@@ -82,6 +82,59 @@ function fakePiApi(name) {
 	};
 }
 
+// A stand-in for `gh`: answers the calls the PR tools make from a JSON state file and logs them.
+const GH_SHIM = `#!/usr/bin/env node
+const fs = require("node:fs");
+const file = process.env.GH_SHIM_STATE;
+const state = JSON.parse(fs.readFileSync(file, "utf8"));
+const args = process.argv.slice(2);
+fs.appendFileSync(file + ".log", JSON.stringify(args) + "\\n");
+const save = () => fs.writeFileSync(file, JSON.stringify(state));
+const out = (value) => { process.stdout.write(JSON.stringify(value)); process.exit(0); };
+const flag = (name) => args[args.indexOf(name) + 1];
+const [cmd, sub] = args;
+if (cmd === "repo" && sub === "view") out({ nameWithOwner: "owner/repo", url: "https://github.com/owner/repo" });
+if (cmd === "pr" && sub === "view") {
+	if (!/^\\d+$/.test(args[2] ?? "")) { process.stderr.write("no pull requests found"); process.exit(1); }
+	out(state.pr);
+}
+if (cmd === "pr" && sub === "checks") {
+	if (!state.checks.length) { process.stderr.write("no checks reported on the '" + state.pr.headRefName + "' branch"); process.exit(1); }
+	out(state.checks);
+}
+if (cmd === "pr" && sub === "comment") { state.comments.push({ body: flag("--body") }); save(); process.exit(0); }
+if (cmd === "pr" && sub === "edit") { state.pr.body = flag("--body"); save(); process.exit(0); }
+if (cmd === "pr" && sub === "list") out([]);
+if (cmd === "pr" && sub === "merge") {
+	if (state.failMerge) { state.failMerge = false; save(); process.stderr.write("GraphQL: Base branch was modified"); process.exit(1); }
+	state.pr.state = "MERGED"; state.mergedWith = args.find((a) => ["--squash", "--merge", "--rebase"].includes(a)); save(); process.exit(0);
+}
+if (cmd === "api") {
+	const endpoint = args.find((a) => a.startsWith("repos/"));
+	if (endpoint === "repos/owner/repo") out(state.repo);
+	if (/\\/issues\\/\\d+\\/comments/.test(endpoint)) out([state.comments]);
+	if (/\\/(pulls\\/\\d+\\/comments|issues\\/\\d+\\/reactions)/.test(endpoint)) out([[]]);
+	if (/\\/commits\\//.test(endpoint)) out({ commit: { committer: { date: "2026-11-30T00:00:00Z" } } });
+}
+process.stderr.write("gh shim: unhandled " + args.join(" "));
+process.exit(2);
+`;
+
+function installGhShim(root, state) {
+	const bin = path.join(root, "bin");
+	fs.mkdirSync(bin, { recursive: true });
+	fs.writeFileSync(path.join(bin, "gh"), GH_SHIM, { mode: 0o755 });
+	const stateFile = path.join(root, "gh-state.json");
+	fs.writeFileSync(stateFile, JSON.stringify(state));
+	process.env.PATH = `${bin}${path.delimiter}${process.env.PATH}`;
+	process.env.GH_SHIM_STATE = stateFile;
+	return {
+		read: () => JSON.parse(fs.readFileSync(stateFile, "utf8")),
+		update: (patch) => fs.writeFileSync(stateFile, JSON.stringify({ ...JSON.parse(fs.readFileSync(stateFile, "utf8")), ...patch })),
+		calls: () => (fs.existsSync(`${stateFile}.log`) ? fs.readFileSync(`${stateFile}.log`, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)) : []),
+	};
+}
+
 const alive = (pid) => {
 	try {
 		process.kill(pid, 0);
@@ -160,6 +213,101 @@ test("workers survive session replacement, results reach the active session, and
 		process.argv[1] = savedArgv1;
 		if (savedSleep === undefined) delete process.env.FAKE_PI_SLEEP_MS;
 		else process.env.FAKE_PI_SLEEP_MS = savedSleep;
+		fs.rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("PR tools: gate outcomes, merge refusal before writes, one review per head, allowed merge method, safe cleanup", { skip: !PI && "Pi is not installed globally" }, async () => {
+	const { root, ext, repo } = setupSandbox();
+	const savedPath = process.env.PATH;
+	const savedState = process.env.GH_SHIM_STATE;
+	const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+	const id = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+	const ctx = { cwd: repo, hasUI: false, sessionManager: { getBranch: () => [], getEntries: () => [] } };
+	try {
+		// A PR branch with one commit, pushed, checked out in its own worktree.
+		const prWorktree = path.join(root, "repo-worktrees", "10-pr");
+		git(repo, "worktree", "add", "-q", "-b", "10-pr", prWorktree, "origin/main");
+		fs.writeFileSync(path.join(prWorktree, "pr.txt"), "pr\n");
+		git(prWorktree, "add", ".");
+		git(prWorktree, ...id, "commit", "-qm", "pr work");
+		git(prWorktree, "push", "-q", "origin", "10-pr");
+
+		// main moves on; sync_pr_branch merges it into the PR branch without rebasing and pushes.
+		fs.writeFileSync(path.join(repo, "main.txt"), "main\n");
+		git(repo, "add", ".");
+		git(repo, ...id, "commit", "-qm", "main moves");
+		git(repo, "push", "-q", "origin", "main");
+		const factory = (await import(path.join(ext, "index.ts"))).default;
+		const pi = fakePiApi("P");
+		factory(pi);
+		await pi.emit("session_start", { reason: "startup" }, ctx);
+		git(prWorktree, "config", "user.name", "t");
+		git(prWorktree, "config", "user.email", "t@example.com");
+		const synced = await pi.tools.sync_pr_branch.execute("s", { worktreePath: prWorktree }, undefined, undefined, ctx);
+		const head = git(prWorktree, "rev-parse", "HEAD");
+		assert.equal(synced.details.commitSha, head);
+		assert.equal(git(repo, "rev-parse", "origin/10-pr"), head);
+		git(prWorktree, "merge-base", "--is-ancestor", "origin/main", "HEAD");
+
+		const shim = installGhShim(root, {
+			pr: { number: 10, headRefOid: head, headRefName: "10-pr", isCrossRepository: false, state: "OPEN", body: "## Summary\n" },
+			checks: [],
+			comments: [],
+			repo: { allow_squash_merge: false, allow_merge_commit: true, allow_rebase_merge: false },
+			failMerge: true,
+		});
+
+		// No CI checks after the grace period settles the watch without passing it.
+		await pi.tools.watch_pr.execute("w1", { prNumber: 10, waitForCodex: false, noChecksGraceSeconds: 0, pollIntervalSeconds: 1 }, undefined, undefined, ctx);
+		await waitFor(() => pi.log.some((entry) => entry.customType === "pr-gate-result"));
+		const settled = pi.log.find((entry) => entry.customType === "pr-gate-result");
+		assert.match(settled.content, /settled without passing \(no CI checks reported\)/);
+
+		// Without a gates-passed head, finalize_pr refuses before writing anything.
+		await assert.rejects(pi.tools.finalize_pr.execute("f0", { prNumber: 10 }, undefined, undefined, ctx), /Pass expectedHeadSha/);
+		const writes = (calls) => calls.filter((call) => call[0] === "pr" && ["comment", "edit", "merge"].includes(call[1]));
+		assert.deepEqual(writes(shim.calls()), []);
+
+		// A failed merge posts the review once; the retry does not repeat it and merges with the allowed method.
+		const review = "## Orchestrator review: accepted";
+		await assert.rejects(
+			pi.tools.finalize_pr.execute("f1", { prNumber: 10, expectedHeadSha: head, reviewBody: review }, undefined, undefined, ctx),
+			/Merge not confirmed/,
+		);
+		const done = await pi.tools.finalize_pr.execute("f2", { prNumber: 10, expectedHeadSha: head, reviewBody: review }, undefined, undefined, ctx);
+		const state = shim.read();
+		assert.equal(state.comments.length, 1);
+		assert.equal(state.mergedWith, "--merge");
+		assert.match(done.content[0].text, /already posted; not posted again/);
+		assert.equal(fs.existsSync(prWorktree), false);
+
+		// Passing checks pass the gates, so finalize_pr may default to that head.
+		shim.update({ checks: [{ bucket: "pass", name: "test", link: "" }], pr: { ...state.pr, state: "OPEN", number: 11, headRefName: "11-next" } });
+		await pi.tools.watch_pr.execute("w2", { prNumber: 11, waitForCodex: false, pollIntervalSeconds: 1 }, undefined, undefined, ctx);
+		await waitFor(() => pi.log.filter((entry) => entry.customType === "pr-gate-result").length === 2);
+		assert.match(pi.log.filter((entry) => entry.customType === "pr-gate-result")[1].content, /: gates passed/);
+
+		// cleanup_worktree keeps unpushed work unless told to discard it.
+		const local = path.join(root, "repo-worktrees", "12-local");
+		git(repo, "worktree", "add", "-q", "-b", "12-local", local, "origin/main");
+		fs.writeFileSync(path.join(local, "x.txt"), "x\n");
+		git(local, "add", ".");
+		git(local, ...id, "commit", "-qm", "unpushed");
+		await assert.rejects(
+			pi.tools.cleanup_worktree.execute("c1", { worktreePath: local, deleteBranch: true }, undefined, undefined, ctx),
+			/on no remote and in no merged PR.*Nothing was removed/,
+		);
+		assert.ok(fs.existsSync(local));
+		const discarded = await pi.tools.cleanup_worktree.execute("c2", { worktreePath: local, deleteBranch: true, discardUnpushed: true }, undefined, undefined, ctx);
+		assert.match(discarded.content[0].text, /unpushed commits discarded/);
+		assert.equal(fs.existsSync(local), false);
+
+		await pi.emit("session_shutdown", { reason: "quit" }, ctx);
+	} finally {
+		process.env.PATH = savedPath;
+		if (savedState === undefined) delete process.env.GH_SHIM_STATE;
+		else process.env.GH_SHIM_STATE = savedState;
 		fs.rmSync(root, { recursive: true, force: true });
 	}
 });

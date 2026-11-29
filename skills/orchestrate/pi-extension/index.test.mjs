@@ -533,7 +533,7 @@ function usage(args, cwd) {
 
 test("usage.py finds Pi sessions where Pi stores them, without machine-specific paths", async () => {
 	const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "orchestrate-usage-")));
-	const savedEnv = { ...process.env };
+	const savedEnv = { HOME: process.env.HOME, PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR, PI_CODING_AGENT_SESSION_DIR: process.env.PI_CODING_AGENT_SESSION_DIR };
 	try {
 		const home = path.join(root, "home");
 		const cloneA = path.join(root, "a", "repo");
@@ -576,7 +576,10 @@ test("usage.py finds Pi sessions where Pi stores them, without machine-specific 
 		assert.equal(partial.conversations.length, 1);
 		assert.deepEqual(partial.missing.map((entry) => entry.target), ["nope"]);
 	} finally {
-		process.env = savedEnv;
+		for (const [key, value] of Object.entries(savedEnv)) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
 		fs.rmSync(root, { recursive: true, force: true });
 	}
 });
