@@ -90,7 +90,7 @@ In order:
 ## Merge
 
 - Merge only after an "accepted" review (and any required CI / automated review gates). Before the first merge check `gh api repos/<owner>/<repo> --jq '{squash:.allow_squash_merge,merge:.allow_merge_commit,rebase:.allow_rebase_merge}'`. Use the method the project's instructions name; otherwise squash if allowed, else a merge commit (`gh pr merge --merge`).
-- Fill the delivery record in the PR body using the actual resolved implementer model ID(s) (never tier aliases), total tokens and tool calls, rework rounds, dispatch-to-merge time (with implementation duration), defects found in review and in acceptance.
+- Fill the delivery record in the PR body using the actual resolved implementer model ID(s) (never tier aliases), total tokens and tool calls, rework rounds, dispatch-to-merge time (with implementation duration), defects found in review and in acceptance. Your client reference says where each metric comes from (`scripts/usage.py` covers Pi and Antigravity only).
 - Clean up the implementer workspace only after its commits are pushed or merged (see your client reference).
 
 ## Release
