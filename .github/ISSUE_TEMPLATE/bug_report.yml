@@ -1,0 +1,66 @@
+name: Bug report
+description: Something in the skill, a client reference, the Pi extension or usage.py does not work as documented.
+labels: [bug]
+body:
+  - type: textarea
+    id: what-happens
+    attributes:
+      label: What happens
+      description: What the agent, tool or script did. Paste error messages and trimmed output.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How to reproduce
+      description: Steps, the tool call or command, and its parameters.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: dropdown
+    id: part
+    attributes:
+      label: Part
+      options:
+        - Workflow (SKILL.md, templates)
+        - Client reference (references/*.md)
+        - Pi extension tools
+        - scripts/usage.py
+        - Installation with npx skills
+    validations:
+      required: true
+  - type: dropdown
+    id: agent
+    attributes:
+      label: Coding agent
+      options:
+        - Claude Code
+        - Codex
+        - Antigravity (IDE or agy)
+        - Pi Agent
+        - Other or not agent-specific
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Versions
+      description: The commit of this repository you installed, and the agent's version.
+      placeholder: "orchestrate abc1234, Pi 1.7.0"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: OS
+      placeholder: "macOS 26.1, Ubuntu 24.04"
+  - type: textarea
+    id: fix
+    attributes:
+      label: Suggested fix
+      description: Optional.
