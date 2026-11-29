@@ -4,16 +4,37 @@ import * as os from "node:os";
 import * as path from "node:path";
 import test from "node:test";
 import {
+	appendMarker,
+	chooseMergeMethod,
+	ciStatusFromChecks,
 	createMutex,
+	createProcessRegistry,
 	createPrWatchState,
 	createReviewRounds,
+	execCommand,
 	fillDeliveryRecord,
+	gateOutcome,
+	getProcessRegistry,
+	hasMarkedComment,
+	parseAllowedMergeMethods,
 	parseCodexReview,
+	planResumeSession,
+	readSessionHeader,
 	resolveExpectedHeadSha,
 	resolveReactionSince,
 	resolveUsageScriptPath,
 	resolveWorkerModel,
+	resolveWorkerSessionDir,
+	reviewMarker,
 } from "./helpers.mjs";
+import {
+	assessBranchDeletion,
+	cleanupFailedWorktreeAdd,
+	ensureWorktree,
+	existingWorktreeProblem,
+	listWorktrees,
+	parseWorktreeList,
+} from "./worktree.ts";
 
 const bot = { login: "chatgpt-codex-connector[bot]" };
 
@@ -131,12 +152,67 @@ test("finalize_pr head verification rejects mismatched live heads and preserves 
 	assert.equal(resolveExpectedHeadSha(acceptedSha, acceptedSha.slice(0, 8)), acceptedSha);
 
 	const state = createPrWatchState();
-	state.markAcceptedHead("GitHub.com/Owner/Repo", 46, acceptedSha);
-	assert.equal(state.getAcceptedHead("github.com/owner/repo", 46), acceptedSha);
+	state.markGatesPassedHead("GitHub.com/Owner/Repo", 46, acceptedSha);
+	assert.equal(state.getGatesPassedHead("github.com/owner/repo", 46), acceptedSha);
 	assert.throws(
-		() => resolveExpectedHeadSha(unreviewedSha, state.getAcceptedHead("github.com/owner/repo", 46)),
+		() => resolveExpectedHeadSha(unreviewedSha, state.getGatesPassedHead("github.com/owner/repo", 46)),
 		/does not match expected/,
 	);
+});
+
+test("an open PR without a gates-passed head or an explicit SHA is not merged; a merged PR keeps its live head", () => {
+	const live = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+	assert.throws(() => resolveExpectedHeadSha(live, undefined, { required: true }), /Pass expectedHeadSha/);
+	assert.equal(resolveExpectedHeadSha(live, undefined, { required: false }), live);
+});
+
+test("only passed or skipped gates pass a head; findings, missing CI and failures do not", () => {
+	assert.deepEqual(gateOutcome("passed", "passed"), { settled: true, gatesPassed: true, outcome: "gates passed" });
+	assert.equal(gateOutcome("skipped", "passed").gatesPassed, true);
+	assert.equal(gateOutcome("passed", "skipped").gatesPassed, true);
+	const findings = gateOutcome("passed", "findings");
+	assert.equal(findings.settled, true);
+	assert.equal(findings.gatesPassed, false);
+	assert.match(findings.outcome, /Codex findings/);
+	const noCi = gateOutcome("none", "skipped");
+	assert.equal(noCi.gatesPassed, false);
+	assert.match(noCi.outcome, /no CI checks reported/);
+	assert.deepEqual(gateOutcome("failed", "pending"), { settled: true, gatesPassed: false, outcome: "gate failed" });
+	assert.equal(gateOutcome("pending", "passed").settled, false);
+});
+
+test("zero CI checks stay pending through the grace period, then settle as none", () => {
+	const pass = { bucket: "pass", name: "test", link: "" };
+	assert.equal(ciStatusFromChecks([], { elapsedMs: 10_000, noChecksGraceMs: 90_000 }), "pending");
+	assert.equal(ciStatusFromChecks([], { elapsedMs: 90_000, noChecksGraceMs: 90_000 }), "none");
+	assert.equal(ciStatusFromChecks([pass, { ...pass, bucket: "skipping" }]), "passed");
+	assert.equal(ciStatusFromChecks([pass, { ...pass, bucket: "pending" }]), "pending");
+	assert.equal(ciStatusFromChecks([pass, { ...pass, bucket: "cancel" }]), "failed");
+});
+
+test("merge method: the named method if allowed, else squash, else a merge commit", () => {
+	const all = parseAllowedMergeMethods({ allow_squash_merge: true, allow_merge_commit: true, allow_rebase_merge: true });
+	const mergeOnly = parseAllowedMergeMethods({ allow_squash_merge: false, allow_merge_commit: true, allow_rebase_merge: false });
+	const rebaseOnly = parseAllowedMergeMethods({ allow_squash_merge: false, allow_merge_commit: false, allow_rebase_merge: true });
+	assert.equal(chooseMergeMethod(undefined, all), "squash");
+	assert.equal(chooseMergeMethod(undefined, mergeOnly), "merge");
+	assert.equal(chooseMergeMethod("merge", all), "merge");
+	assert.throws(() => chooseMergeMethod("squash", mergeOnly), /does not allow squash/);
+	assert.throws(() => chooseMergeMethod(undefined, rebaseOnly), /neither squash merges nor merge commits/);
+	assert.equal(chooseMergeMethod("rebase", rebaseOnly), "rebase");
+	assert.equal(parseAllowedMergeMethods({ name: "repo" }), undefined);
+	assert.throws(() => chooseMergeMethod(undefined, undefined), /pass mergeMethod/);
+	assert.equal(chooseMergeMethod("squash", undefined), "squash");
+});
+
+test("a review comment is recognised by its marker, so a retry does not post it twice", () => {
+	const sha = "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678";
+	const marker = reviewMarker(12, sha);
+	const body = appendMarker("## Orchestrator review: accepted\n", marker);
+	assert.ok(body.endsWith(`${marker}\n`));
+	assert.equal(hasMarkedComment([{ body: "unrelated" }], marker), false);
+	assert.equal(hasMarkedComment([{ body: "unrelated" }, { body }], marker), true);
+	assert.equal(hasMarkedComment([{ body: appendMarker("x", reviewMarker(12, "ffff")) }], marker), false);
 });
 
 test("pre-existing Codex thumbs-up after commit timestamp passes when not requesting review, and passed state persists per SHA", () => {
@@ -198,5 +274,328 @@ test("usage.py resolution prefers the bundled skill script, falls back to global
 		assert.equal(resolveUsageScriptPath(extDir, {}, fakeHome), bundledUsage);
 	} finally {
 		fs.rmSync(tmpRoot, { recursive: true, force: true });
+	}
+});
+
+test("execCommand reports exit codes, timeouts, output caps and missing commands like pi.exec", async () => {
+	const ok = await execCommand(process.execPath, ["-e", "process.stdout.write('out'); process.stderr.write('err'); process.exit(3)"]);
+	assert.deepEqual(ok, { stdout: "out", stderr: "err", code: 3, killed: false, truncated: false });
+	const slow = await execCommand(process.execPath, ["-e", "setTimeout(() => {}, 10000)"], { timeout: 200 });
+	assert.equal(slow.killed, true);
+	const big = await execCommand(process.execPath, ["-e", "process.stdout.write('x'.repeat(5000))"], { maxBuffer: 100 });
+	assert.equal(big.truncated, true);
+	assert.equal(big.stdout.length, 100);
+	const missing = await execCommand("definitely-not-a-command-orchestrate", []);
+	assert.equal(missing.code, 127);
+	const controller = new AbortController();
+	const aborted = execCommand(process.execPath, ["-e", "setTimeout(() => {}, 10000)"], { signal: controller.signal });
+	controller.abort();
+	assert.equal((await aborted).killed, true);
+});
+
+function fakeOwner(log, { active = true, fail } = {}) {
+	const owner = {
+		active,
+		isActive: () => owner.active,
+		handle(item) {
+			if (fail) return fail(item);
+			log.push(item.id);
+		},
+		reportError(item, error) {
+			log.push(`error:${item.id}:${error.message}`);
+		},
+	};
+	return owner;
+}
+
+test("the process registry queues deliveries without an owner and hands them to the next one", async () => {
+	const registry = createProcessRegistry();
+	const first = [];
+	const ownerA = fakeOwner(first);
+	registry.attach(ownerA);
+	registry.deliver({ id: "a1" });
+	assert.deepEqual(first, ["a1"]);
+
+	// Session replacement: the old owner detaches; results arriving in the gap wait.
+	ownerA.active = false;
+	registry.detach(ownerA);
+	registry.deliver({ id: "gap" });
+	registry.deliver({ id: "status", queue: false });
+	assert.equal(registry.pendingCount(), 1);
+
+	const second = [];
+	registry.attach(fakeOwner(second));
+	assert.deepEqual(second, ["gap"]);
+	assert.equal(registry.pendingCount(), 0);
+	assert.deepEqual(first, ["a1"]);
+});
+
+test("a delivery that fails because its owner went stale is retried by the next owner; a live owner's error is reported", async () => {
+	const registry = createProcessRegistry();
+	const log = [];
+	const stale = fakeOwner(log, {
+		fail: async () => {
+			stale.active = false;
+			throw new Error("This extension ctx is stale");
+		},
+	});
+	registry.attach(stale);
+	registry.deliver({ id: "result" });
+	await registry.settle();
+	assert.equal(registry.pendingCount(), 1);
+	const next = [];
+	registry.attach(fakeOwner(next));
+	assert.deepEqual(next, ["result"]);
+
+	const broken = fakeOwner(log, { fail: () => { throw new Error("bug"); } });
+	registry.attach(broken);
+	registry.deliver({ id: "x" });
+	assert.deepEqual(log, ["error:x:bug"]);
+	assert.equal(registry.pendingCount(), 0);
+});
+
+test("the process registry is shared through globalThis across extension instances", () => {
+	const host = {};
+	assert.equal(getProcessRegistry(host), getProcessRegistry(host));
+	assert.notEqual(getProcessRegistry(host), getProcessRegistry({}));
+});
+
+test("worker session dir follows PI_CODING_AGENT_SESSION_DIR, then settings sessionDir, relative to the worker cwd", () => {
+	const home = "/home/u";
+	assert.equal(resolveWorkerSessionDir({ env: {}, cwd: "/w", homeDir: home }), undefined);
+	assert.equal(resolveWorkerSessionDir({ env: {}, settingsSessionDir: "sessions", cwd: "/w", homeDir: home }), "/w/sessions");
+	assert.equal(resolveWorkerSessionDir({ env: { PI_CODING_AGENT_SESSION_DIR: "~/s" }, settingsSessionDir: "x", cwd: "/w", homeDir: home }), "/home/u/s");
+});
+
+function writeSession(dir, id, cwd) {
+	fs.mkdirSync(dir, { recursive: true });
+	const file = path.join(dir, `2026-11-30T00-00-00-000Z_${id}.jsonl`);
+	fs.writeFileSync(file, `${JSON.stringify({ type: "session", version: 3, id, timestamp: "2026-11-30T00:00:00.000Z", cwd })}\n`);
+	return file;
+}
+
+test("resume planning opens only sessions recorded for the worktree, by file path", async () => {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "orchestrate-resume-"));
+	try {
+		const worktree = path.join(root, "wt");
+		const other = path.join(root, "other");
+		fs.mkdirSync(worktree);
+		fs.mkdirSync(other);
+		const local = writeSession(path.join(root, "s-wt"), "repo-issue-7-r1", worktree);
+		const foreign = writeSession(path.join(root, "s-other"), "repo-issue-9-r1", other);
+		assert.deepEqual(readSessionHeader(local), { id: "repo-issue-7-r1", cwd: worktree });
+		const sessions = [
+			{ id: "repo-issue-7-r1", path: local, cwd: worktree },
+			{ id: "repo-issue-9-r1", path: foreign, cwd: other },
+		];
+		const lookup = {
+			readHeader: readSessionHeader,
+			findLocal: (id) => sessions.find((s) => s.id === id && s.cwd === worktree)?.path,
+			listLocal: async () => sessions.filter((s) => s.cwd === worktree),
+			listAll: async () => sessions,
+		};
+		const plan = (sessionArg) => planResumeSession({ sessionArg, worktreePath: worktree, baseCwd: root, lookup });
+		assert.deepEqual(await plan("repo-issue-7-r1"), { sessionFile: local, sessionId: "repo-issue-7-r1" });
+		assert.deepEqual(await plan("repo-issue-7"), { sessionFile: local, sessionId: "repo-issue-7-r1" });
+		assert.deepEqual(await plan(local), { sessionFile: local, sessionId: "repo-issue-7-r1" });
+		await assert.rejects(plan("repo-issue-9-r1"), /belongs to .*other, not/);
+		await assert.rejects(plan(foreign), /belongs to .*other, not/);
+		await assert.rejects(plan("missing"), /No Pi session "missing"/);
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true });
+	}
+});
+
+async function git(cwd, ...args) {
+	const result = await execCommand("git", args, { cwd });
+	if (result.code !== 0) throw new Error(`git ${args.join(" ")}: ${result.stderr}`);
+	return result.stdout.trim();
+}
+
+async function scratchRepo() {
+	const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "orchestrate-git-")));
+	const origin = path.join(root, "origin.git");
+	const repo = path.join(root, "repo");
+	await git(root, "init", "-q", "--bare", origin);
+	await git(root, "init", "-q", "-b", "main", repo);
+	await git(repo, "config", "user.name", "Test");
+	await git(repo, "config", "user.email", "test@example.com");
+	fs.writeFileSync(path.join(repo, "a.txt"), "a\n");
+	await git(repo, "add", ".");
+	await git(repo, "commit", "-qm", "init");
+	await git(repo, "remote", "add", "origin", origin);
+	await git(repo, "push", "-q", "origin", "main");
+	await git(repo, "fetch", "-q", "origin");
+	return { root, repo, cleanup: () => fs.rmSync(root, { recursive: true, force: true }) };
+}
+
+test("ensureWorktree creates and reuses linked worktrees but refuses the main checkout, subdirectories and locked worktrees", async () => {
+	const { root, repo, cleanup } = await scratchRepo();
+	try {
+		const created = await ensureWorktree({ cwd: repo, branch: "7-feature" });
+		assert.equal(created.created, true);
+		assert.equal(created.worktreePath, path.join(root, "repo-worktrees", "7-feature"));
+		const reused = await ensureWorktree({ cwd: repo, branch: "7-feature", worktreePath: created.worktreePath });
+		assert.deepEqual({ created: reused.created, branch: reused.branch }, { created: false, branch: "7-feature" });
+
+		await assert.rejects(ensureWorktree({ cwd: repo, worktreePath: "." }), /main checkout/);
+		fs.mkdirSync(path.join(created.worktreePath, "sub"));
+		await assert.rejects(ensureWorktree({ cwd: repo, worktreePath: path.join(created.worktreePath, "sub") }), /inside the work tree/);
+		await assert.rejects(ensureWorktree({ cwd: repo, branch: "8-other", worktreePath: created.worktreePath }), /expected "8-other"/);
+
+		await git(repo, "worktree", "lock", "--reason", "initializing", created.worktreePath);
+		await assert.rejects(ensureWorktree({ cwd: repo, worktreePath: created.worktreePath }), /locked \(initializing\)/);
+		const entries = await listWorktrees(repo);
+		assert.equal(entries.find((entry) => entry.path === created.worktreePath)?.locked, "initializing");
+	} finally {
+		cleanup();
+	}
+});
+
+test("a failed worktree add is cleaned up: partial directory, registration and the new branch at its base", async () => {
+	const { root, repo, cleanup } = await scratchRepo();
+	try {
+		const worktreePath = path.join(root, "repo-worktrees", "9-partial");
+		const baseCommit = await git(repo, "rev-parse", "origin/main");
+		await git(repo, "worktree", "add", "-q", "-b", "9-partial", worktreePath, "origin/main");
+		await git(repo, "worktree", "lock", "--reason", "initializing", worktreePath);
+		const notes = await cleanupFailedWorktreeAdd({ repoRoot: repo, worktreePath, newBranch: "9-partial", baseCommit });
+		assert.equal(fs.existsSync(worktreePath), false);
+		assert.equal((await listWorktrees(repo)).some((entry) => entry.path === worktreePath), false);
+		assert.equal((await execCommand("git", ["show-ref", "--verify", "--quiet", "refs/heads/9-partial"], { cwd: repo })).code, 1);
+		assert.equal(notes.length, 2);
+	} finally {
+		cleanup();
+	}
+});
+
+test("worktree list parsing keeps branch, head, lock reason and prunable state", () => {
+	const entries = parseWorktreeList([
+		"worktree /r", "HEAD aaa", "branch refs/heads/main", "",
+		"worktree /r-worktrees/x", "HEAD bbb", "branch refs/heads/x", "locked initializing", "",
+		"worktree /r-worktrees/y", "HEAD ccc", "detached", "prunable gitdir file points to non-existent location", "",
+	].join("\n"));
+	assert.deepEqual(entries.map((entry) => [entry.isMain, entry.branch, entry.head, entry.locked, entry.prunable]), [
+		[true, "main", "aaa", undefined, false],
+		[false, "x", "bbb", "initializing", false],
+		[false, undefined, "ccc", undefined, true],
+	]);
+	assert.match(existingWorktreeProblem({ targetPath: "/r-worktrees/y", toplevel: "/r-worktrees/y", entry: entries[2] }), /prunable/);
+});
+
+test("a branch may be deleted only when pushed or merged through a PR, including squash merges with the remote branch gone", async () => {
+	const { repo, cleanup } = await scratchRepo();
+	try {
+		await git(repo, "switch", "-q", "-c", "5-work");
+		fs.writeFileSync(path.join(repo, "b.txt"), "b\n");
+		await git(repo, "add", ".");
+		await git(repo, "commit", "-qm", "work");
+		const tip = await git(repo, "rev-parse", "HEAD");
+		await git(repo, "switch", "-q", "main");
+		const noPrs = async () => [];
+
+		const unpushed = await assessBranchDeletion({ repoRoot: repo, branch: "5-work", mergedPrHeads: noPrs });
+		assert.equal(unpushed.safe, false);
+		assert.match(unpushed.reason, /1 commit\(s\)/);
+
+		const squashMerged = await assessBranchDeletion({ repoRoot: repo, branch: "5-work", mergedPrHeads: async () => [tip] });
+		assert.equal(squashMerged.safe, true);
+
+		const ghDown = await assessBranchDeletion({ repoRoot: repo, branch: "5-work", mergedPrHeads: async () => { throw new Error("offline"); } });
+		assert.equal(ghDown.safe, false);
+
+		await git(repo, "push", "-q", "origin", "5-work");
+		const pushed = await assessBranchDeletion({ repoRoot: repo, branch: "5-work", mergedPrHeads: noPrs });
+		assert.equal(pushed.safe, true);
+
+		assert.equal((await assessBranchDeletion({ repoRoot: repo, branch: "main", mergedPrHeads: noPrs })).safe, false);
+		assert.equal((await assessBranchDeletion({ repoRoot: repo, branch: "gone", mergedPrHeads: noPrs })).missing, true);
+	} finally {
+		cleanup();
+	}
+});
+
+const USAGE_PY = path.join(path.dirname(new URL(import.meta.url).pathname), "..", "scripts", "usage.py");
+const PYTHON = fs.existsSync("/usr/bin/python3") ? "/usr/bin/python3" : "python3";
+
+function piSession(file, id, cwd, tokens) {
+	fs.mkdirSync(path.dirname(file), { recursive: true });
+	const lines = [
+		{ type: "session", version: 3, id, timestamp: "2026-11-30T00:00:00.000Z", cwd },
+		{ type: "message", timestamp: "2026-11-30T00:00:10.000Z", message: { role: "assistant", model: "prov/model", content: [{ type: "toolCall" }], usage: { input: tokens, output: 1 } } },
+	];
+	fs.writeFileSync(file, lines.map((line) => JSON.stringify(line)).join("\n") + "\n");
+}
+
+function usage(args, cwd) {
+	return execCommand(PYTHON, [USAGE_PY, ...args], { cwd });
+}
+
+test("usage.py finds Pi sessions where Pi stores them, without machine-specific paths", async () => {
+	const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "orchestrate-usage-")));
+	const savedEnv = { ...process.env };
+	try {
+		const home = path.join(root, "home");
+		const cloneA = path.join(root, "a", "repo");
+		const cloneB = path.join(root, "b", "repo");
+		fs.mkdirSync(cloneA, { recursive: true });
+		fs.mkdirSync(cloneB, { recursive: true });
+		process.env.HOME = home;
+		delete process.env.PI_CODING_AGENT_DIR;
+		delete process.env.PI_CODING_AGENT_SESSION_DIR;
+
+		// Default agent dir ~/.pi/agent, one subfolder per cwd; the same ID in two clones is ambiguous until --cwd picks one.
+		const sessions = path.join(home, ".pi", "agent", "sessions");
+		piSession(path.join(sessions, "--a-repo--", "2026-11-30T00-00-00-000Z_repo-issue-1-r1.jsonl"), "repo-issue-1-r1", cloneA, 100);
+		piSession(path.join(sessions, "--b-repo--", "2026-11-30T00-00-00-000Z_repo-issue-1-r1.jsonl"), "repo-issue-1-r1", cloneB, 200);
+		const ambiguous = await usage(["repo-issue-1-r1"], root);
+		assert.equal(ambiguous.code, 1);
+		assert.match(ambiguous.stderr, /Ambiguous Pi session ID repo-issue-1-r1/);
+		const picked = JSON.parse((await usage(["--cwd", cloneB, "repo-issue-1-r1"], root)).stdout);
+		assert.equal(picked.aggregate.input_tokens, 200);
+		assert.equal(picked.aggregate.tool_calls, 1);
+
+		// PI_CODING_AGENT_DIR moves the agent dir.
+		process.env.PI_CODING_AGENT_DIR = path.join(root, "agent");
+		piSession(path.join(root, "agent", "sessions", "--x--", "2026-11-30T00-00-00-000Z_moved.jsonl"), "moved", cloneA, 7);
+		assert.equal(JSON.parse((await usage(["moved"], root)).stdout).aggregate.input_tokens, 7);
+
+		// A sessionDir setting (relative to the cwd) is a flat folder.
+		fs.mkdirSync(path.join(cloneA, ".pi"));
+		fs.writeFileSync(path.join(cloneA, ".pi", "settings.json"), JSON.stringify({ sessionDir: ".sessions" }));
+		piSession(path.join(cloneA, ".sessions", "2026-11-30T00-00-00-000Z_flat.jsonl"), "flat", cloneA, 9);
+		assert.equal(JSON.parse((await usage(["flat"], cloneA)).stdout).aggregate.input_tokens, 9);
+
+		// PI_CODING_AGENT_SESSION_DIR wins over the setting.
+		process.env.PI_CODING_AGENT_SESSION_DIR = path.join(root, "env-sessions");
+		piSession(path.join(root, "env-sessions", "2026-11-30T00-00-00-000Z_envs.jsonl"), "envs", cloneA, 11);
+		assert.equal(JSON.parse((await usage(["envs"], cloneA)).stdout).aggregate.input_tokens, 11);
+
+		// --allow-missing reports instead of failing.
+		const partial = JSON.parse((await usage(["--allow-missing", "envs", "nope"], cloneA)).stdout);
+		assert.equal(partial.conversations.length, 1);
+		assert.deepEqual(partial.missing.map((entry) => entry.target), ["nope"]);
+	} finally {
+		process.env = savedEnv;
+		fs.rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("usage.py finds Antigravity transcripts in every ~/.gemini app data dir that has brain/", async () => {
+	const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "orchestrate-agy-")));
+	const savedHome = process.env.HOME;
+	try {
+		process.env.HOME = root;
+		for (const [app, id, tokens] of [["antigravity", "ide-conv", 5], ["antigravity-cli", "cli-conv", 6]]) {
+			const logs = path.join(root, ".gemini", app, "brain", id, ".system_generated", "logs");
+			fs.mkdirSync(logs, { recursive: true });
+			fs.writeFileSync(path.join(logs, "transcript.jsonl"), `${JSON.stringify({ source: "MODEL", model: "gemini-x", created_at: "2026-11-30T00:00:00Z", input_tokens: tokens, output_tokens: 1 })}\n`);
+		}
+		fs.mkdirSync(path.join(root, ".gemini", "config"), { recursive: true });
+		const result = JSON.parse((await usage(["ide-conv", "cli-conv"], root)).stdout);
+		assert.deepEqual(result.conversations.map((conversation) => conversation.input_tokens), [5, 6]);
+	} finally {
+		process.env.HOME = savedHome;
+		fs.rmSync(root, { recursive: true, force: true });
 	}
 });

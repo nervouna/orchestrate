@@ -1,6 +1,8 @@
+import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 
 export function createMutex() {
 	let tail = Promise.resolve();
@@ -14,6 +16,151 @@ export function createMutex() {
 		} finally {
 			release();
 		}
+	};
+}
+
+// Runs a command without a shell, like Pi's own exec, but without depending on an extension
+// runtime: background work started by one session must keep working after /reload or /new
+// invalidate that session's `pi` handle.
+export function execCommand(command, args, options = {}) {
+	const { cwd, timeout = 30_000, signal, maxBuffer = 16 * 1024 * 1024 } = options;
+	return new Promise((resolve) => {
+		const stdoutDecoder = new StringDecoder("utf8");
+		const stderrDecoder = new StringDecoder("utf8");
+		let stdout = "";
+		let stderr = "";
+		let outputBytes = 0;
+		let killed = false;
+		let truncated = false;
+		let done = false;
+		let timeoutTimer;
+		let forceKillTimer;
+		let child;
+
+		const finish = (code, extraStderr) => {
+			if (done) return;
+			done = true;
+			clearTimeout(timeoutTimer);
+			clearTimeout(forceKillTimer);
+			signal?.removeEventListener("abort", kill);
+			stdout += stdoutDecoder.end();
+			stderr += stderrDecoder.end();
+			if (extraStderr) stderr += extraStderr;
+			resolve({ stdout, stderr, code, killed, truncated });
+		};
+		function kill() {
+			if (killed || !child) return;
+			killed = true;
+			child.kill("SIGTERM");
+			forceKillTimer = setTimeout(() => {
+				if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+			}, 5000);
+			forceKillTimer.unref?.();
+		}
+		const take = (chunk) => {
+			if (truncated) return undefined;
+			const remaining = maxBuffer - outputBytes;
+			if (chunk.length <= remaining) {
+				outputBytes += chunk.length;
+				return chunk;
+			}
+			truncated = true;
+			kill();
+			return remaining > 0 ? chunk.subarray(0, remaining) : undefined;
+		};
+
+		try {
+			child = spawn(command, args, { cwd, shell: false, stdio: ["ignore", "pipe", "pipe"] });
+		} catch (error) {
+			finish(127, error instanceof Error ? error.message : String(error));
+			return;
+		}
+		child.stdout.on("data", (chunk) => {
+			const kept = take(chunk);
+			if (kept) stdout += stdoutDecoder.write(kept);
+		});
+		child.stderr.on("data", (chunk) => {
+			const kept = take(chunk);
+			if (kept) stderr += stderrDecoder.write(kept);
+		});
+		child.on("error", (error) => finish(127, error.message));
+		child.on("close", (code) => finish(code ?? 1));
+		if (signal) {
+			if (signal.aborted) kill();
+			else signal.addEventListener("abort", kill, { once: true });
+		}
+		if (timeout > 0) timeoutTimer = setTimeout(kill, timeout);
+	});
+}
+
+const REGISTRY_KEY = Symbol.for("pi-orchestrate-worker/registry/v1");
+
+// One registry per Pi process. Each session runtime loads a new extension instance, so running
+// workers, PR watches and undelivered results live here; the instance of the active session
+// attaches as the owner and receives deliveries. Without an owner, deliveries wait in a queue.
+export function getProcessRegistry(host = globalThis) {
+	if (!host[REGISTRY_KEY]) {
+		Object.defineProperty(host, REGISTRY_KEY, { value: createProcessRegistry(), configurable: true });
+	}
+	return host[REGISTRY_KEY];
+}
+
+export function createProcessRegistry() {
+	let owner;
+	const pending = [];
+	const tasks = new Set();
+
+	const track = (promise) => {
+		tasks.add(promise);
+		void promise.then(() => tasks.delete(promise), () => tasks.delete(promise));
+		return promise;
+	};
+	const onFailure = (target, item, error) => {
+		if (!target.isActive()) {
+			// The owner went away mid-delivery: hand the item to the next owner.
+			if (owner === target) owner = undefined;
+			dispatch(item);
+			return;
+		}
+		target.reportError?.(item, error);
+	};
+	const dispatch = (item) => {
+		const target = owner;
+		if (!target || !target.isActive()) {
+			if (target) owner = undefined;
+			if (item.queue !== false) pending.push(item);
+			return;
+		}
+		let result;
+		try {
+			result = target.handle(item);
+		} catch (error) {
+			onFailure(target, item, error);
+			return;
+		}
+		if (result && typeof result.then === "function") {
+			track(Promise.resolve(result).catch((error) => onFailure(target, item, error)));
+		}
+	};
+
+	return {
+		workers: new Map(),
+		watches: new Map(),
+		watchSequence: 0,
+		get owner() {
+			return owner;
+		},
+		attach(next) {
+			owner = next;
+			while (owner === next && pending.length) dispatch(pending.shift());
+		},
+		detach(previous) {
+			if (owner === previous) owner = undefined;
+		},
+		deliver: dispatch,
+		pendingCount: () => pending.length,
+		track,
+		settle: () => Promise.allSettled([...tasks]),
 	};
 }
 
@@ -68,6 +215,27 @@ export function parseCodexReview(comments, inline, reactions, commitSha, reactio
 	return { status: approved ? "passed" : "pending", findings };
 }
 
+// CI status for one PR head. Zero checks right after a push usually means they are not
+// registered yet, so it stays pending until the grace period ends, then reports "none".
+export function ciStatusFromChecks(checks, { elapsedMs = 0, noChecksGraceMs = 90_000 } = {}) {
+	if (checks.some((check) => check.bucket === "fail" || check.bucket === "cancel")) return "failed";
+	if (!checks.length) return elapsedMs >= noChecksGraceMs ? "none" : "pending";
+	return checks.every((check) => check.bucket === "pass" || check.bucket === "skipping") ? "passed" : "pending";
+}
+
+// Only passed or explicitly skipped gates make a head "gates passed". Codex findings and a
+// missing CI run settle the watch without passing it.
+export function gateOutcome(ci, codex) {
+	if (ci === "failed" || codex === "failed") return { settled: true, gatesPassed: false, outcome: "gate failed" };
+	if (ci === "pending" || codex === "pending") return { settled: false, gatesPassed: false };
+	const ok = (status) => status === "passed" || status === "skipped";
+	if (ok(ci) && ok(codex)) return { settled: true, gatesPassed: true, outcome: "gates passed" };
+	const reasons = [];
+	if (!ok(ci)) reasons.push(ci === "none" ? "no CI checks reported" : `CI ${ci}`);
+	if (!ok(codex)) reasons.push(codex === "findings" ? "Codex findings" : `Codex ${codex}`);
+	return { settled: true, gatesPassed: false, outcome: `settled without passing (${reasons.join(", ")})` };
+}
+
 export function createReviewRounds() {
 	const tracked = new Map();
 	return (repo, prNumber, sha, maxRounds) => {
@@ -85,7 +253,7 @@ export function createReviewRounds() {
 
 export function createPrWatchState() {
 	const passedCodex = new Set();
-	const acceptedHeads = new Map();
+	const gatesPassedHeads = new Map();
 	return {
 		markCodexPassed(repo, prNumber, sha) {
 			passedCodex.add(prShaKey(repo, prNumber, sha));
@@ -93,11 +261,11 @@ export function createPrWatchState() {
 		hasCodexPassed(repo, prNumber, sha) {
 			return passedCodex.has(prShaKey(repo, prNumber, sha));
 		},
-		markAcceptedHead(repo, prNumber, sha) {
-			acceptedHeads.set(prKey(repo, prNumber), sha);
+		markGatesPassedHead(repo, prNumber, sha) {
+			gatesPassedHeads.set(prKey(repo, prNumber), sha);
 		},
-		getAcceptedHead(repo, prNumber) {
-			return acceptedHeads.get(prKey(repo, prNumber));
+		getGatesPassedHead(repo, prNumber) {
+			return gatesPassedHeads.get(prKey(repo, prNumber));
 		},
 	};
 }
@@ -110,8 +278,15 @@ export function prShaKey(repo, prNumber, sha) {
 	return `${prKey(repo, prNumber)}@${sha.toLowerCase()}`;
 }
 
-export function resolveExpectedHeadSha(liveHeadSha, expectedHeadSha) {
-	if (!expectedHeadSha) return liveHeadSha;
+export function resolveExpectedHeadSha(liveHeadSha, expectedHeadSha, { required = false } = {}) {
+	if (!expectedHeadSha) {
+		if (required) {
+			throw new Error(
+				"No watch_pr run passed every gate on this PR's head in this session, so there is no accepted head to merge. Pass expectedHeadSha: the commit you reviewed and accepted.",
+			);
+		}
+		return liveHeadSha;
+	}
 	const normalizedExpected = expectedHeadSha.trim().toLowerCase();
 	const normalizedLive = liveHeadSha.trim().toLowerCase();
 	if (!/^[0-9a-f]{7,40}$/.test(normalizedExpected)) {
@@ -121,6 +296,49 @@ export function resolveExpectedHeadSha(liveHeadSha, expectedHeadSha) {
 		throw new Error(`PR head ${liveHeadSha} does not match expected ${expectedHeadSha}; refusing to merge.`);
 	}
 	return normalizedExpected.length === 40 ? normalizedExpected : liveHeadSha;
+}
+
+export const MERGE_METHODS = ["squash", "merge", "rebase"];
+
+export function parseAllowedMergeMethods(repo) {
+	const allowed = {
+		squash: repo?.allow_squash_merge,
+		merge: repo?.allow_merge_commit,
+		rebase: repo?.allow_rebase_merge,
+	};
+	return Object.values(allowed).some((value) => typeof value === "boolean") ? allowed : undefined;
+}
+
+// The project's named method wins; otherwise squash if allowed, else a merge commit.
+export function chooseMergeMethod(requested, allowed) {
+	if (requested) {
+		if (allowed && allowed[requested] === false) {
+			throw new Error(`This repository does not allow ${requested} merges.`);
+		}
+		return requested;
+	}
+	if (!allowed) {
+		throw new Error(
+			"Could not read the repository's allowed merge methods; pass mergeMethod (the method the project's instructions name).",
+		);
+	}
+	if (allowed.squash) return "squash";
+	if (allowed.merge) return "merge";
+	throw new Error(
+		"The repository allows neither squash merges nor merge commits; pass mergeMethod if the project's instructions name another method.",
+	);
+}
+
+export function reviewMarker(prNumber, sha) {
+	return `<!-- orchestrate-review pr=${prNumber} head=${sha.toLowerCase()} -->`;
+}
+
+export function appendMarker(body, marker) {
+	return `${body.trimEnd()}\n\n${marker}\n`;
+}
+
+export function hasMarkedComment(comments, marker) {
+	return comments.some((comment) => typeof comment?.body === "string" && comment.body.includes(marker));
 }
 
 export function resolveReactionSince({
@@ -176,16 +394,98 @@ export function resolveWorkerModel(requestedModel, env = process.env) {
 export function resolveUsageScriptPath(extensionDir, env = process.env, homeDir = os.homedir()) {
 	const candidates = [
 		path.resolve(extensionDir, "../scripts/usage.py"),
-		path.resolve(extensionDir, "../../../.agents/skills/orchestrate/scripts/usage.py"),
 		path.join(homeDir, ".agents", "skills", "orchestrate", "scripts", "usage.py"),
 	];
 	const piAgentDir = env.PI_CODING_AGENT_DIR?.trim();
 	if (piAgentDir) {
-		candidates.push(path.join(piAgentDir, "skills", "orchestrate", "scripts", "usage.py"));
+		candidates.push(path.join(expandTilde(piAgentDir, homeDir), "skills", "orchestrate", "scripts", "usage.py"));
 	}
 	candidates.push(path.join(homeDir, ".pi", "agent", "skills", "orchestrate", "scripts", "usage.py"));
 	for (const candidate of candidates) {
 		if (fs.existsSync(candidate)) return candidate;
 	}
 	throw new Error(`Could not locate orchestrate usage.py. Checked: ${candidates.join(", ")}`);
+}
+
+export function expandTilde(rawPath, homeDir = os.homedir()) {
+	if (rawPath === "~") return homeDir;
+	if (rawPath.startsWith("~/")) return path.join(homeDir, rawPath.slice(2));
+	return rawPath;
+}
+
+// Where a `pi` child started in `cwd` looks for sessions: PI_CODING_AGENT_SESSION_DIR, else
+// the merged settings `sessionDir` (both relative to the child's cwd), else Pi's default
+// per-cwd folder under the agent dir (undefined here).
+export function resolveWorkerSessionDir({ env = process.env, settingsSessionDir, cwd, homeDir = os.homedir() }) {
+	const raw = env.PI_CODING_AGENT_SESSION_DIR || settingsSessionDir;
+	if (!raw) return undefined;
+	return path.resolve(cwd, expandTilde(raw, homeDir));
+}
+
+export function samePath(left, right) {
+	const canonical = (value) => {
+		const resolved = path.resolve(value);
+		try {
+			return fs.realpathSync(resolved);
+		} catch {
+			return resolved;
+		}
+	};
+	return canonical(left) === canonical(right);
+}
+
+export function readSessionHeader(file) {
+	let handle;
+	try {
+		handle = fs.openSync(file, "r");
+		const buffer = Buffer.alloc(1024 * 1024);
+		const bytes = fs.readSync(handle, buffer, 0, buffer.length, 0);
+		const firstLine = buffer.subarray(0, bytes).toString("utf8").split("\n", 1)[0];
+		const header = JSON.parse(firstLine);
+		if (header?.type !== "session" || typeof header.id !== "string") return undefined;
+		return { id: header.id, cwd: typeof header.cwd === "string" ? header.cwd : "" };
+	} catch {
+		return undefined;
+	} finally {
+		if (handle !== undefined) fs.closeSync(handle);
+	}
+}
+
+export function looksLikeSessionPath(sessionArg) {
+	return sessionArg.includes("/") || sessionArg.includes("\\") || sessionArg.endsWith(".jsonl");
+}
+
+// Resolve the session a resumed worker opens to a file whose recorded cwd is the worktree.
+// Pi would otherwise prompt on stdin ("Fork this session into current directory?") for a
+// session from another cwd, eat the first line of the brief and exit 0; and opening a session
+// file by path runs Pi in the cwd recorded in that file.
+export async function planResumeSession({ sessionArg, worktreePath, baseCwd, lookup }) {
+	if (looksLikeSessionPath(sessionArg)) {
+		const file = path.resolve(baseCwd, expandTilde(sessionArg));
+		const header = await lookup.readHeader(file);
+		if (!header) throw new Error(`Not a readable Pi session file: ${file}`);
+		if (!header.cwd || !samePath(header.cwd, worktreePath)) {
+			throw new Error(
+				`Session file ${file} belongs to ${header.cwd || "an unknown directory"}, not ${worktreePath}. Resume it with that worktreePath, or dispatch_worker with a fresh sessionId.`,
+			);
+		}
+		return { sessionFile: file, sessionId: header.id };
+	}
+	const exact = await lookup.findLocal(sessionArg);
+	if (exact) return { sessionFile: exact, sessionId: sessionArg };
+	const local = (await lookup.listLocal()).filter((session) => session.id.startsWith(sessionArg));
+	if (local.length === 1) return { sessionFile: local[0].path, sessionId: local[0].id };
+	if (local.length > 1) {
+		throw new Error(`Session prefix "${sessionArg}" matches ${local.length} sessions in ${worktreePath}; pass the full session ID.`);
+	}
+	const elsewhere = (await lookup.listAll()).filter((session) => session.id.startsWith(sessionArg));
+	if (elsewhere.length) {
+		const owners = [...new Set(elsewhere.map((session) => session.cwd || "an unknown directory"))];
+		throw new Error(
+			`Pi session "${sessionArg}" belongs to ${owners.join(", ")}, not ${worktreePath}. Resume it with that worktreePath, or dispatch_worker with a fresh sessionId.`,
+		);
+	}
+	throw new Error(
+		`No Pi session "${sessionArg}" found for ${worktreePath}. A worker that failed before its prompt was recorded leaves no session; dispatch a fresh worker instead.`,
+	);
 }

@@ -1,14 +1,34 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { execCommand } from "./helpers.mjs";
 
-export function commandRunner(pi: ExtensionAPI, cwd: string, signal?: AbortSignal) {
-	const run = (command: string, args: string[], options?: { cwd?: string; timeout?: number; maxBuffer?: number }) => {
+// Quick queries use the default; operations that touch the network or check out files get longer.
+export const QUICK_TIMEOUT_MS = 30_000;
+export const LONG_TIMEOUT_MS = 300_000;
+
+export interface CommandResult {
+	stdout: string;
+	stderr: string;
+	code: number;
+	killed: boolean;
+	truncated: boolean;
+}
+
+export interface CommandOptions {
+	cwd?: string;
+	timeout?: number;
+	maxBuffer?: number;
+}
+
+export function commandRunner(cwd: string, signal?: AbortSignal) {
+	const run = (command: string, args: string[], options?: CommandOptions): Promise<CommandResult> => {
 		signal?.throwIfAborted();
-		return pi.exec(command, args, { cwd, signal, timeout: 30_000, ...options });
+		return execCommand(command, args, { cwd, signal, timeout: QUICK_TIMEOUT_MS, ...options });
 	};
-	const checked = async (command: string, args: string[], options?: Parameters<typeof run>[2]) => {
+	const checked = async (command: string, args: string[], options?: CommandOptions) => {
 		const result = await run(command, args, options);
 		if (result.code !== 0 || result.killed || result.truncated) {
-			const reason = result.stderr.trim() || result.stdout.trim() || `exit ${result.code}`;
+			const reason = result.killed
+				? `timed out or was stopped after ${(options?.timeout ?? QUICK_TIMEOUT_MS) / 1000}s`
+				: result.stderr.trim() || result.stdout.trim() || `exit ${result.code}`;
 			throw new Error(`${command} ${args[0]}: ${reason.slice(-1500)}`);
 		}
 		return result.stdout;
@@ -32,7 +52,13 @@ export async function readPullRequest(commands: Commands, repo: string, number: 
 	return JSON.parse(await commands.checked("gh", ["pr", "view", String(number), "--repo", repo, "--json", fields]));
 }
 
-export async function resolveRepository(commands: Commands, repo?: string) {
+export interface Repository {
+	host: string;
+	name: string;
+	selector: string;
+}
+
+export async function resolveRepository(commands: Commands, repo?: string): Promise<Repository> {
 	if (repo && !/^(?:[\w.-]+\/)?[\w.-]+\/[\w.-]+$/.test(repo)) {
 		throw new Error("Use OWNER/REPO or HOST/OWNER/REPO for repo.");
 	}
@@ -43,4 +69,12 @@ export async function resolveRepository(commands: Commands, repo?: string) {
 	);
 	const host = new URL(data.url).hostname;
 	return { host, name: data.nameWithOwner, selector: `${host}/${data.nameWithOwner}` };
+}
+
+export async function githubApi(commands: Commands, repo: Repository, endpoint: string): Promise<any[]> {
+	const separator = endpoint.includes("?") ? "&" : "?";
+	const response = await commands.checked("gh", [
+		"api", "--hostname", repo.host, "--paginate", "--slurp", `repos/${repo.name}/${endpoint}${separator}per_page=100`,
+	]);
+	return JSON.parse(response).flat();
 }
