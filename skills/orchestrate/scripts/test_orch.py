@@ -102,6 +102,10 @@ if args[0] == "api":
         kind, number, what = match.groups()
         key = {"comments": "comments" if kind == "issues" else "inline", "reactions": "reactions"}[what]
         out([state[key].get(number, [])])
+    if endpoint == "repos/owner/repo/pulls":
+        query = [a for a in args if a.startswith("repos/")][0]
+        base = re.search(r"base=([^&]+)", query).group(1)
+        out([[p for p in state["prs"].values() if p["baseRefName"] == base and p["state"] == "OPEN"]])
     if endpoint == "repos/owner/repo/milestones":
         out([state["milestones"]])
     if endpoint == "repos/owner/repo/issues":
@@ -338,6 +342,8 @@ class MergeAndCleanupTest(SandboxTest):
         worktree, head = self.branch_with_commit("30-feature")
         self.box.pr(30, head, "30-feature")
         self.box.pr(31, "9" * 40, "31-stacked", base="30-feature")
+        for number in range(100, 135):  # more than gh pr list's default page of 30
+            self.box.pr(number, "7" * 40, f"{number}-stacked", base="30-feature")
         self.box.update(settings={"allow_squash_merge": False, "allow_merge_commit": True, "allow_rebase_merge": False},
                         merge_fail_once=True)
 
@@ -351,6 +357,8 @@ class MergeAndCleanupTest(SandboxTest):
         state = self.box.state()
         self.assertEqual((merged["method"], state["merged_with"]), ("merge", "--merge"))
         self.assertEqual(state["prs"]["31"]["baseRefName"], "main")
+        self.assertEqual(len(merged["retargeted"]), 36)
+        self.assertTrue(all(state["prs"][str(n)]["baseRefName"] == "main" for n in range(100, 135)))
         self.assertEqual(state["deleted_refs"], ["30-feature"])
         self.assertEqual(merged["localDefaultBranch"], "updated")
 
@@ -587,6 +595,11 @@ class CodexUsageTest(unittest.TestCase):
         self.write(exec_output, [{"type": "thread.started", "thread_id": session}])
         richer = usage.collect(usage.parse_args(["--codex-home", self.home, exec_output]))["conversations"][0]
         self.assertEqual(richer["models"], ["gpt-x"])
+
+        # The session named by ID and by its exec output is counted once.
+        both = usage.collect(usage.parse_args(["--codex-home", self.home, session, exec_output]))
+        self.assertEqual(len(both["conversations"]), 1)
+        self.assertEqual(both["aggregate"]["total_tokens"], 1050)
 
 
 if __name__ == "__main__":

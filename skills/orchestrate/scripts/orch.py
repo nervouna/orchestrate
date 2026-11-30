@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.parse import quote
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 SKILL_DIR = os.path.dirname(SCRIPT_DIR)
@@ -489,8 +490,8 @@ def cmd_merge(args, repo):
     result["merged"] = True
     if delete_branch:
         # Deleting the head branch closes PRs stacked on it, so move them to this PR's base first.
-        dependents = gh_json(["pr", "list", "--repo", repo.selector, "--base", pr["headRefName"],
-                              "--state", "open", "--json", "number"], repo.cwd) or []
+        # Every page: gh pr list stops at 30 by default.
+        dependents = repo.api(f"pulls?state=open&base={quote(pr['headRefName'], safe='')}", paginate=True)
         for dependent in dependents:
             gh(["pr", "edit", str(dependent["number"]), "--repo", repo.selector, "--base", pr["baseRefName"]], repo.cwd)
             result["retargeted"].append(dependent["number"])

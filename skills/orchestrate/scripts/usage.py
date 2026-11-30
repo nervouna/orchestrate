@@ -598,6 +598,22 @@ def merge_summaries(conversation_id, summaries):
     return merged
 
 
+def summarized_sources(paths, codex_home=None):
+    """The files a summary actually reads: a `codex exec --json` file stands for its session's
+    rollouts when those exist. Two targets with the same sources are the same session."""
+    sources = []
+    for path in [paths] if isinstance(paths, str) else paths:
+        records = load_jsonl(path)
+        if not is_codex_rollout(records) and is_codex_exec_output(records):
+            thread = summarize_codex_exec_output(None, records)["conversation_id"]
+            rollouts = find_codex_rollouts(thread, resolve_codex_home(codex_home))
+            if rollouts:
+                sources.extend(rollouts)
+                continue
+        sources.append(path)
+    return tuple(sorted(set(os.path.realpath(source) for source in sources)))
+
+
 def summarize_file(conversation_id, path, codex_home=None):
     records = load_jsonl(path)
     if is_codex_rollout(records):
@@ -672,8 +688,9 @@ def collect(args):
                 raise
             missing.append({"target": target, "error": str(error)})
             continue
-        # The same session named twice (by ID and by path, or by two jobs) is counted once.
-        key = tuple(sorted(os.path.realpath(p) for p in ([paths] if isinstance(paths, str) else paths)))
+        # The same session named twice (by ID and by path, by an exec output file, or by two
+        # jobs) is counted once: compare the files the summary would read.
+        key = summarized_sources(paths, getattr(args, "codex_home", None))
         if key in seen:
             continue
         seen.add(key)

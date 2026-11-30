@@ -314,9 +314,8 @@ export function registerPrDelivery(
 				// and only once the merge is confirmed.
 				if (deleteBranch && !pr.isCrossRepository && !isProtectedBranch(pr.headRefName)) {
 					try {
-						const stacked = JSON.parse(await commands.checked("gh", [
-							"pr", "list", "--repo", repo.selector, "--base", pr.headRefName, "--state", "open", "--json", "number",
-						])) as { number: number }[];
+						// Every page: gh pr list stops at 30 by default.
+						const stacked = await githubApi(commands, repo, `pulls?state=open&base=${encodeURIComponent(pr.headRefName)}`) as { number: number }[];
 						for (const dependent of stacked) {
 							await commands.checked("gh", ["pr", "edit", String(dependent.number), "--repo", repo.selector, "--base", pr.baseRefName]);
 							notes.push(`Moved stacked PR #${dependent.number} to ${pr.baseRefName}.`);
