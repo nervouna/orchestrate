@@ -11,6 +11,24 @@ ANTIGRAVITY_HOME = "~/.gemini"
 
 DEFAULT_PI_AGENT_DIR = "~/.pi/agent"
 
+DEFAULT_CODEX_HOME = "~/.codex"
+
+# Rollout items that are tool calls, and `codex exec --json` items that are.
+CODEX_ROLLOUT_TOOL_ITEMS = (
+    "function_call",
+    "custom_tool_call",
+    "local_shell_call",
+    "web_search_call",
+    "tool_search_call",
+    "mcp_tool_call",
+)
+CODEX_EXEC_TOOL_ITEMS = (
+    "command_execution",
+    "file_change",
+    "mcp_tool_call",
+    "web_search",
+)
+
 ANTIGRAVITY_TOKEN_FIELDS = (
     "input_tokens",
     "cache_read_tokens",
@@ -25,11 +43,11 @@ PI_USAGE_FIELDS = (
 )
 
 
-def parse_args():
+def build_parser():
     parser = argparse.ArgumentParser(
         description=(
-            "Summarize token usage, tool calls, models and duration of Pi sessions "
-            "and Antigravity conversations as JSON."
+            "Summarize token usage, tool calls, models and duration of Pi sessions, "
+            "Codex sessions and Antigravity conversations as JSON."
         ),
     )
     parser.add_argument(
@@ -53,6 +71,10 @@ def parse_args():
         ),
     )
     parser.add_argument(
+        "--codex-home",
+        help="Codex home directory. Default: $CODEX_HOME, else ~/.codex.",
+    )
+    parser.add_argument(
         "--cwd",
         help=(
             "Directory the Pi session was started in: only sessions recorded for it match "
@@ -69,11 +91,15 @@ def parse_args():
         "targets",
         nargs="+",
         help=(
-            "Pi session ID (or unique prefix), Antigravity conversation ID, or the path "
-            "of a session or transcript .jsonl file."
+            "Pi session ID (or unique prefix), Codex session ID, Antigravity conversation "
+            "ID, or the path of a session, transcript or `codex exec --json` .jsonl file."
         ),
     )
-    return parser.parse_args()
+    return parser
+
+
+def parse_args(argv=None):
+    return build_parser().parse_args(argv)
 
 
 def expand(path, base_dir=None):
@@ -201,6 +227,26 @@ def resolve_pi_session_path(target, session_dir, flat, filter_cwd):
     return None
 
 
+def resolve_codex_home(codex_home):
+    if codex_home:
+        return expand(codex_home)
+    env_dir = os.environ.get("CODEX_HOME")
+    if env_dir:
+        return expand(env_dir)
+    return expand(DEFAULT_CODEX_HOME)
+
+
+def find_codex_rollouts(session_id, codex_home):
+    """Rollout files of one Codex session; a resumed session can span several."""
+    if not session_id or any(ch in session_id for ch in "*?[]/\\"):
+        return []
+    matches = []
+    for folder in ("sessions", "archived_sessions"):
+        pattern = os.path.join(codex_home, folder, "**", f"rollout-*-{session_id}.jsonl")
+        matches.extend(glob.glob(pattern, recursive=True))
+    return sorted(set(matches))
+
+
 def resolve_transcript_path(target, args):
     if os.path.isfile(target):
         return os.path.basename(target), target
@@ -223,8 +269,13 @@ def resolve_transcript_path(target, args):
     )
     if pi_match is not None:
         return pi_match
+    codex_home = resolve_codex_home(getattr(args, "codex_home", None))
+    rollouts = find_codex_rollouts(target, codex_home)
+    if rollouts:
+        return target, rollouts
     raise FileNotFoundError(
-        f"Transcript or Pi session not found for {target} (Pi sessions searched in {session_dir})"
+        f"Transcript or session not found for {target} (Pi sessions searched in "
+        f"{session_dir}, Codex sessions in {codex_home})"
     )
 
 
@@ -439,11 +490,136 @@ def summarize_pi_session(conversation_id, records):
     }
 
 
-def summarize_transcript(conversation_id, path):
+def is_codex_rollout(records):
+    return bool(records) and records[0].get("type") == "session_meta" and isinstance(
+        records[0].get("payload"), dict
+    )
+
+
+def is_codex_exec_output(records):
+    return any(record.get("type") in ("thread.started", "turn.completed") for record in records)
+
+
+def empty_summary(conversation_id):
+    return {
+        "conversation_id": conversation_id,
+        "models": [],
+        "turns": 0,
+        "tool_calls": 0,
+        "input_tokens": 0,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
+        "output_tokens": 0,
+        "total_tokens": 0,
+        "last_context_tokens": 0,
+        "started_at": None,
+        "ended_at": None,
+        "duration_seconds": 0.0,
+    }
+
+
+def summarize_codex_rollout(conversation_id, records):
+    """A Codex rollout file: token_count events carry cumulative usage, where
+    input_tokens includes cached_input_tokens and total = input + output."""
+    summary = empty_summary(conversation_id)
+    bounds = {"earliest": None, "latest": None, "started_at": None, "ended_at": None}
+    totals = None
+    for record in records:
+        update_time_bounds(record.get("timestamp"), bounds)
+        payload = record.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        record_type = record.get("type")
+        if record_type == "session_meta" and payload.get("id"):
+            summary["conversation_id"] = payload["id"]
+        elif record_type == "turn_context":
+            model_name = payload.get("model")
+            if model_name and model_name not in summary["models"]:
+                summary["models"].append(model_name)
+        elif record_type == "response_item" and payload.get("type") in CODEX_ROLLOUT_TOOL_ITEMS:
+            summary["tool_calls"] += 1
+        elif record_type == "event_msg" and payload.get("type") == "token_count":
+            info = payload.get("info")
+            if not isinstance(info, dict):
+                continue
+            if isinstance(info.get("total_token_usage"), dict):
+                totals = info["total_token_usage"]
+            last = info.get("last_token_usage")
+            if isinstance(last, dict):
+                summary["turns"] += 1
+                summary["last_context_tokens"] = read_int(last, "input_tokens")
+    if totals:
+        apply_codex_usage(summary, totals)
+    summary["started_at"] = bounds["started_at"]
+    summary["ended_at"] = bounds["ended_at"]
+    summary["duration_seconds"] = format_duration(bounds)
+    return summary
+
+
+def apply_codex_usage(summary, usage):
+    total_input = read_int(usage, "input_tokens")
+    cached = min(read_int(usage, "cached_input_tokens"), total_input)
+    output = read_int(usage, "output_tokens")
+    summary["input_tokens"] += total_input - cached
+    summary["cache_read_tokens"] += cached
+    summary["cache_write_tokens"] += read_int(usage, "cache_write_input_tokens")
+    summary["output_tokens"] += output
+    summary["total_tokens"] += read_int(usage, "total_tokens") or total_input + output
+
+
+def summarize_codex_exec_output(conversation_id, records):
+    """`codex exec --json` output: usage per turn, no model or timestamps."""
+    summary = empty_summary(conversation_id)
+    for record in records:
+        record_type = record.get("type")
+        if record_type == "thread.started" and record.get("thread_id"):
+            summary["conversation_id"] = record["thread_id"]
+        elif record_type == "turn.completed" and isinstance(record.get("usage"), dict):
+            summary["turns"] += 1
+            apply_codex_usage(summary, record["usage"])
+            summary["last_context_tokens"] = read_int(record["usage"], "input_tokens")
+        elif record_type == "item.completed":
+            item = record.get("item")
+            if isinstance(item, dict) and item.get("type") in CODEX_EXEC_TOOL_ITEMS:
+                summary["tool_calls"] += 1
+    return summary
+
+
+def merge_summaries(conversation_id, summaries):
+    if len(summaries) == 1:
+        return summaries[0]
+    merged = build_aggregate(summaries)
+    merged["conversation_id"] = summaries[0]["conversation_id"] or conversation_id
+    merged["last_context_tokens"] = summaries[-1]["last_context_tokens"]
+    starts = [s["started_at"] for s in summaries if s["started_at"]]
+    ends = [s["ended_at"] for s in summaries if s["ended_at"]]
+    merged["started_at"] = min(starts, key=parse_timestamp) if starts else None
+    merged["ended_at"] = max(ends, key=parse_timestamp) if ends else None
+    return merged
+
+
+def summarize_file(conversation_id, path, codex_home=None):
     records = load_jsonl(path)
+    if is_codex_rollout(records):
+        return summarize_codex_rollout(conversation_id, records)
+    if is_codex_exec_output(records):
+        summary = summarize_codex_exec_output(conversation_id, records)
+        # The session's rollout has the model and timestamps; prefer it when present.
+        rollouts = find_codex_rollouts(summary["conversation_id"], resolve_codex_home(codex_home))
+        if rollouts:
+            return summarize_transcript(summary["conversation_id"], rollouts, codex_home)
+        return summary
     if is_pi_session(records):
         return summarize_pi_session(conversation_id, records)
     return summarize_antigravity_transcript(conversation_id, records)
+
+
+def summarize_transcript(conversation_id, paths, codex_home=None):
+    if isinstance(paths, str):
+        paths = [paths]
+    return merge_summaries(
+        conversation_id, [summarize_file(conversation_id, path, codex_home) for path in paths]
+    )
 
 
 def build_aggregate(summaries):
@@ -483,26 +659,25 @@ def build_aggregate(summaries):
     }
 
 
-def main():
-    args = parse_args()
+def collect(args):
+    """Summarize args.targets; raises FileNotFoundError unless args.allow_missing."""
     summaries = []
     missing = []
-    seen_paths = set()
+    seen = set()
     for target in args.targets:
         try:
-            conversation_id, path = resolve_transcript_path(target, args)
+            conversation_id, paths = resolve_transcript_path(target, args)
         except FileNotFoundError as error:
             if not args.allow_missing:
-                print(str(error), file=sys.stderr)
-                sys.exit(1)
+                raise
             missing.append({"target": target, "error": str(error)})
             continue
         # The same session named twice (by ID and by path, or by two jobs) is counted once.
-        real_path = os.path.realpath(path)
-        if real_path in seen_paths:
+        key = tuple(sorted(os.path.realpath(p) for p in ([paths] if isinstance(paths, str) else paths)))
+        if key in seen:
             continue
-        seen_paths.add(real_path)
-        summaries.append(summarize_transcript(conversation_id, path))
+        seen.add(key)
+        summaries.append(summarize_transcript(conversation_id, paths, getattr(args, "codex_home", None)))
 
     payload = {
         "conversations": summaries,
@@ -510,6 +685,16 @@ def main():
     }
     if args.allow_missing:
         payload["missing"] = missing
+    return payload
+
+
+def main():
+    args = parse_args()
+    try:
+        payload = collect(args)
+    except FileNotFoundError as error:
+        print(str(error), file=sys.stderr)
+        sys.exit(1)
     print(json.dumps(payload, indent=2))
 
 
