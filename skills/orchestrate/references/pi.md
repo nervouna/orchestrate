@@ -52,7 +52,7 @@ Before dispatching in Pi, check whether `dispatch_worker` is available in this s
 
 ## Zero-extension fallback (`git worktree` + `pi -p`)
 
-If the extension is not loaded:
+If the extension is not loaded, `scripts/orch.py` covers the same steps (`worktree`, `sync`, `gates`, `review`, `delivery-record`, `merge`, `cleanup`); see the Scripts section of SKILL.md.
 
 ```sh
 git fetch origin

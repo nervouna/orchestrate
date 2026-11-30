@@ -36,12 +36,8 @@ These flags only set the worker's own sandbox. A process inherits the sandbox of
 
 Prefer explicit git worktree isolation for every implementer PR:
 
-1. Fetch and create the worktree outside the repo:
-   ```sh
-   git fetch origin
-   git worktree add -b <N>-<slug> "../<repo>-worktrees/<N>-<slug>" origin/main
-   ```
-2. Write the filled [../templates/brief.md](../templates/brief.md) to a temporary file outside the git tree (for example `/tmp/brief-<N>.md`) and run `codex exec` in that worktree with the permission flag you chose:
+1. Create the worktree outside the repo: `python3 <skill-dir>/scripts/orch.py worktree --issue <N>` fetches `origin`, creates `<N>-<slug>` from `origin/main` under `../<repo>-worktrees/`, and prints its `branch` and `path`.
+2. Write the brief with `orch.py brief --issue <N> --branch <N>-<slug> --out /tmp/brief-<N>.md` (it fills the fixed fields and lists the placeholders left), fill in the rest, and run `codex exec` in that worktree with the permission flag you chose:
    ```sh
    codex exec -C "../<repo>-worktrees/<N>-<slug>" --approve-for-me \
      -c model_reasoning_effort=medium --json -o /tmp/report-<N>.md \
@@ -60,9 +56,6 @@ Prefer explicit git worktree isolation for every implementer PR:
 ## Rework, merge, and cleanup
 
 - **Rework**: if the worker's prior context is still small, resume it with `codex exec resume <session-id>` inside the PR worktree, with the same permission flag (or `send_input` if using a native subagent). If its context is large, run a fresh `codex exec` in the existing PR worktree with the defect brief.
-- **Metrics**: the resolved model is the `-m` value or the configured `model`. Tokens come from the `usage` object of each `turn.completed` event in the `--json` output (`input_tokens`, `cached_input_tokens`, `output_tokens`, `reasoning_output_tokens`); add them up across the worker's runs. Count tool calls from the `command_execution` items. `scripts/usage.py` does not read Codex sessions.
-- **Cleanup**: after the PR is merged (never before commits are pushed or merged), remove the worktree and temp files:
-  ```sh
-  git worktree remove "../<repo>-worktrees/<N>-<slug>"
-  rm -f /tmp/brief-<N>.md /tmp/report-<N>.md /tmp/codex-<N>.jsonl
-  ```
+- **PR gates**: `orch.py gates --pr N` reports CI and Codex review status for the head; `--wait 900` blocks until they settle.
+- **Metrics**: `orch.py delivery-record --pr N --usage <session-id> …` reads the worker's Codex session (model, tokens, tool calls, duration) through `scripts/usage.py`, which looks in `$CODEX_HOME/sessions` (default `~/.codex`) and also accepts the `--json` output file.
+- **Merge and cleanup**: `orch.py merge --pr N --sha <accepted head>`, then `orch.py cleanup --branch <N>-<slug>` (it refuses work that is neither pushed nor merged) and `rm -f /tmp/brief-<N>.md /tmp/report-<N>.md /tmp/codex-<N>.jsonl`.
