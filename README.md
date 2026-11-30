@@ -37,6 +37,8 @@ pi install -l ~/.agents/skills/orchestrate/pi-extension
 
 Because `pi install` registers a local path in place without copying files, future `npx skills update` runs update the extension automatically on next Pi launch or `/reload`.
 
+Workers and PR watches belong to the Pi process: they keep running across `/reload`, `/new`, `/resume` and `/fork`, and report to whichever session is active when they finish. Quitting Pi stops them.
+
 ## Repository layout
 
 ```text
@@ -53,7 +55,7 @@ skills/orchestrate/
 │   ├── review.md
 │   └── pull_request_template.md
 ├── scripts/
-│   └── usage.py              # Session/transcript usage summary (Pi & Antigravity)
+│   └── usage.py              # Session/transcript usage summary (Pi and Antigravity only)
 └── pi-extension/
     ├── package.json          # Pi package manifest (extensions only)
     ├── index.ts
@@ -62,13 +64,14 @@ skills/orchestrate/
     ├── commands.ts
     ├── worktree.ts
     ├── helpers.mjs
-    └── index.test.mjs
+    ├── index.test.mjs
+    └── runtime.test.mjs      # Drives the extension with a fake Pi (needs Pi installed globally)
 ```
 
 ## Verification
 
 ```sh
-node --test skills/orchestrate/pi-extension/index.test.mjs
+node --test skills/orchestrate/pi-extension/index.test.mjs skills/orchestrate/pi-extension/runtime.test.mjs
 python3 -m py_compile skills/orchestrate/scripts/usage.py
 ```
 

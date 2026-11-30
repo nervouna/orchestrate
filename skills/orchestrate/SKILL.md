@@ -41,7 +41,7 @@ description: >-
 
 The orchestrator is the expensive part (44% of the cost in the first project: one 20-hour session grew to 765k tokens).
 
-- One orchestrator conversation per milestone. A new conversation starts from the tracking issue, open issues and PRs, and `AGENTS.md` / `CLAUDE.md`. At milestone end, post the status comment and tell the user to start a new conversation.
+- One orchestrator conversation per milestone. A new conversation starts from the tracking issue, open issues and PRs, and `AGENTS.md` / `CLAUDE.md`. At milestone end, post the status comment and tell the user to start a new conversation (your client reference says what happens to workers still running).
 - Keep big output out of this context: no full logs, full diffs or images except for a UI check; ask implementers for one line of evidence per item.
 - Do mechanical work directly (merging `main` into a PR branch, a doc fix). Dispatch only work that needs reading lots of code or making decisions.
 
@@ -90,7 +90,7 @@ In order:
 ## Merge
 
 - Merge only after an "accepted" review (and any required CI / automated review gates). Before the first merge check `gh api repos/<owner>/<repo> --jq '{squash:.allow_squash_merge,merge:.allow_merge_commit,rebase:.allow_rebase_merge}'`. Use the method the project's instructions name; otherwise squash if allowed, else a merge commit (`gh pr merge --merge`).
-- Fill the delivery record in the PR body using the actual resolved implementer model ID(s) (never tier aliases), total tokens and tool calls, rework rounds, dispatch-to-merge time (with implementation duration), defects found in review and in acceptance.
+- Fill the delivery record in the PR body using the actual resolved implementer model ID(s) (never tier aliases), total tokens and tool calls, rework rounds, dispatch-to-merge time (with implementation duration), defects found in review and in acceptance. Your client reference says where each metric comes from (`scripts/usage.py` covers Pi and Antigravity only).
 - Clean up the implementer workspace only after its commits are pushed or merged (see your client reference).
 
 ## Release

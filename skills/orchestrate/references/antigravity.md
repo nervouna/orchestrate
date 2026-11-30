@@ -32,7 +32,7 @@ If a future Antigravity release exposes explicit model IDs in `invoke_subagent`'
 ## Review, rework, merge, and cleanup
 
 - **Leftover tasks**: check both `ps -axo pid,ppid,etime,command` and `manage_task(Action="list")`; stop anything left running.
-- **Usage & context check**: run `python3 <skill-dir>/scripts/usage.py <conversationId> [...]` (add `--app-data-dir <appDataDir>` if not using default `~/.gemini/antigravity*` paths). Record the actual resolved model ID(s) from the transcript in the PR delivery record, never `flash`/`pro` tier aliases.
+- **Usage & context check**: run `python3 <skill-dir>/scripts/usage.py <conversationId> [...]`. It searches every app data dir under `~/.gemini` that has a `brain/` folder (`~/.gemini/antigravity` for the IDE, `~/.gemini/antigravity-cli` for `agy`); add `--app-data-dir <appDataDir>` for one elsewhere. Record the actual resolved model ID(s) from the transcript in the PR delivery record, never `flash`/`pro` tier aliases.
 - **Rework**:
   - Small `last_context_tokens`: `send_message(Recipient="<conversationId>", Message="<defect brief>")`.
   - Large context: dispatch a fresh `invoke_subagent` on the PR branch; once the superseded subagent's commits are confirmed on `origin`, run `manage_subagents(Action="kill", ConversationIds=["<oldConversationId>"])` to delete its `share`/`branch` workspace (`transcript.jsonl` is preserved).

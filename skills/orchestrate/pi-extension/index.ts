@@ -7,19 +7,34 @@ import {
 	type ExtensionAPI,
 	type ExtensionContext,
 	formatSize,
+	getAgentDir,
+	SessionManager,
+	SettingsManager,
 	truncateHead,
 	truncateTail,
 } from "@earendil-works/pi-coding-agent";
 import { Box, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { createMutex, createPrWatchState, resolveWorkerModel } from "./helpers.mjs";
-import { registerPrDelivery, workerMetadata } from "./pr-delivery.ts";
-import { registerPrWatch } from "./pr-watch.ts";
+import { commandRunner, resolveRepository } from "./commands.ts";
 import {
+	createMutex,
+	createPrWatchState,
+	getProcessRegistry,
+	planResumeSession,
+	readSessionHeader,
+	resolveWorkerModel,
+	resolveWorkerSessionDir,
+} from "./helpers.mjs";
+import { registerPrDelivery, workerMetadata } from "./pr-delivery.ts";
+import { type PrWatchItem, registerPrWatch } from "./pr-watch.ts";
+import {
+	assessBranchDeletion,
 	canonicalizePath,
 	DEFAULT_BASE_REF,
+	deleteLocalBranch,
 	ensureWorktree,
 	findRepoRoot,
+	listWorktrees,
 	removeWorktree,
 	sanitizeSegment,
 	stripLeadingAt,
@@ -48,7 +63,10 @@ interface WorkerJob {
 	branch?: string;
 	model: string;
 	thinking?: string;
+	tools?: string;
+	approveProject?: boolean;
 	sessionId: string;
+	sessionFile?: string;
 	worktreePath: string;
 	pid?: number;
 	status: WorkerStatus;
@@ -70,10 +88,42 @@ interface WorkerResultDetails {
 	metadata?: Awaited<ReturnType<typeof workerMetadata>>;
 }
 
-interface ActiveWorker {
+type Capture = ReturnType<typeof createBoundedCapture>;
+
+// A worker process tracked in the process registry. Its event handlers touch only this record
+// and the registry, never a session's `pi` or `ctx`, so it keeps running across session
+// replacement and its result reaches whichever session is active when it exits.
+interface WorkerRecord {
+	job: WorkerJob;
 	child: ChildProcess;
+	stdout: Capture;
+	stderr: Capture;
 	waitForClose: Promise<void>;
+	exited: boolean;
+	stopRequested?: "user" | "quit";
 	killTimer?: ReturnType<typeof setTimeout>;
+}
+
+type RegistryItem =
+	| { kind: "worker-exit"; jobId: string }
+	| { kind: "status"; queue: false }
+	| PrWatchItem;
+
+interface ProcessRegistry {
+	workers: Map<string, WorkerRecord>;
+	watches: Map<string, { stop: () => void; prNumber: number }>;
+	watchSequence: number;
+	attach(owner: RegistryOwner): void;
+	detach(owner: RegistryOwner): void;
+	deliver(item: RegistryItem): void;
+	track<T>(promise: Promise<T>): Promise<T>;
+	settle(): Promise<unknown>;
+}
+
+interface RegistryOwner {
+	isActive(): boolean;
+	handle(item: RegistryItem): unknown;
+	reportError(item: RegistryItem, error: unknown): void;
 }
 
 function getPiInvocation(args: string[]): { command: string; args: string[] } {
@@ -259,6 +309,12 @@ function nextResumeJobId(baseJobId: string, existing: Map<string, WorkerJob>): s
 	}
 	return makeUniqueJobId(`${baseJobId}-r2`, existing);
 }
+const ApproveProjectParam = Type.Optional(
+	Type.Boolean({
+		description:
+			"Pass --approve so the worker loads the worktree's trust-gated project resources (.pi/settings.json, .pi extensions and skills, .agents/skills). Without it, a worktree with no saved trust decision and defaultProjectTrust \"ask\" or \"never\" skips them. Default: false.",
+	}),
+);
 
 const DispatchWorkerParams = Type.Object({
 	prompt: Type.String({ description: "Filled worker brief passed to pi -p via stdin" }),
@@ -286,7 +342,8 @@ const DispatchWorkerParams = Type.Object({
 	),
 	worktreePath: Type.Optional(
 		Type.String({
-			description: "Optional worktree path. Defaults to ../<repo>-worktrees/<branch> and is created from baseRef if absent.",
+			description:
+				"Optional worktree path: the top level of a linked worktree of this repository (never the main checkout). Defaults to ../<repo>-worktrees/<branch> and is created from baseRef if absent.",
 		}),
 	),
 	baseRef: Type.Optional(
@@ -305,6 +362,7 @@ const DispatchWorkerParams = Type.Object({
 			description: "Optional Pi --tools value (e.g. read,grep,find,ls for read-only work)",
 		}),
 	),
+	approveProject: ApproveProjectParam,
 });
 
 const ResumeWorkerParams = Type.Object({
@@ -316,7 +374,8 @@ const ResumeWorkerParams = Type.Object({
 	),
 	sessionId: Type.Optional(
 		Type.String({
-			description: "Existing Pi session ID or session file path to resume (required if jobId is not known)",
+			description:
+				"Existing Pi session ID or session file path to resume (required if jobId is not known). The session must have been started in worktreePath.",
 		}),
 	),
 	worktreePath: Type.Optional(
@@ -330,6 +389,7 @@ const ResumeWorkerParams = Type.Object({
 			description: "Optional Pi --thinking override",
 		}),
 	),
+	approveProject: ApproveProjectParam,
 	newJobId: Type.Optional(Type.String({ description: "Optional job ID for this resumed run" })),
 });
 
@@ -358,38 +418,76 @@ const CleanupWorktreeParams = Type.Object({
 	),
 	force: Type.Optional(
 		Type.Boolean({
-			description: "Pass --force to git worktree remove (and -D if deleteBranch is true). Default: false.",
+			description: "Remove the worktree even if it has uncommitted changes, which are lost. Default: false.",
 		}),
 	),
 	deleteBranch: Type.Optional(
 		Type.Boolean({
-			description: "Also delete the worktree's local branch after removing the worktree. Default: false.",
+			description:
+				"Also delete the worktree's local branch, but only when its tip is on a remote or in a merged PR (checked first; nothing is removed otherwise). Default: false.",
+		}),
+	),
+	discardUnpushed: Type.Optional(
+		Type.Boolean({
+			description: "With deleteBranch, delete the branch even if its commits are on no remote and in no merged PR. Default: false.",
 		}),
 	),
 });
+
+function readSessionDirSetting(cwd: string): string | undefined {
+	try {
+		return SettingsManager.create(cwd, getAgentDir()).getSessionDir();
+	} catch {
+		return undefined;
+	}
+}
+
+// The session directory a `pi` child started in `cwd` uses (undefined: Pi's default per-cwd folder).
+function workerSessionDir(cwd: string): string | undefined {
+	return resolveWorkerSessionDir({ env: process.env, settingsSessionDir: readSessionDirSetting(cwd), cwd });
+}
+
+function locateSessionFile(cwd: string, sessionId: string): string | undefined {
+	try {
+		return SessionManager.findById(cwd, sessionId, workerSessionDir(cwd));
+	} catch {
+		return undefined;
+	}
+}
+
+function sessionLookup(cwd: string) {
+	const sessionDir = workerSessionDir(cwd);
+	const toEntry = (session: { id: string; path: string; cwd: string }) => ({ id: session.id, path: session.path, cwd: session.cwd });
+	return {
+		readHeader: (file: string) => readSessionHeader(file),
+		findLocal: (id: string) => SessionManager.findById(cwd, id, sessionDir),
+		listLocal: async () => (await SessionManager.list(cwd, sessionDir)).map(toEntry),
+		listAll: async () => (await SessionManager.listAll(sessionDir)).map(toEntry),
+	};
+}
 
 export default function (pi: ExtensionAPI) {
 	if (process.env[WORKER_CHILD_ENV] === "1") {
 		return;
 	}
 
+	const registry = getProcessRegistry() as ProcessRegistry;
 	const jobs = new Map<string, WorkerJob>();
-	const activeWorkers = new Map<string, ActiveWorker>();
-	const killedByUser = new Set<string>();
 	const withWorktreeLock = createMutex();
 	const prWatchState = createPrWatchState();
-	const stopPrWatches = registerPrWatch(pi, prWatchState);
-	registerPrDelivery(pi, jobs, withWorktreeLock, prWatchState);
-	const metadataTasks = new Set<Promise<void>>();
-	const metadataController = new AbortController();
+	const prWatch = registerPrWatch(pi, prWatchState);
+	registerPrDelivery(pi, jobs, withWorktreeLock, prWatchState, locateSessionFile);
 	let activeUiContext: ExtensionContext | undefined;
-	let isShuttingDown = false;
+	let ownerActive = false;
+	let ownerController = new AbortController();
 	let workerSequence = 0;
+
+	const runningRecords = () => [...registry.workers.values()].filter((record) => !record.exited);
 
 	const updateStatusBar = (ctx?: ExtensionContext) => {
 		const targetCtx = ctx ?? activeUiContext;
 		if (!targetCtx?.hasUI) return;
-		const runningCount = activeWorkers.size;
+		const runningCount = runningRecords().length;
 		if (runningCount === 0) {
 			targetCtx.ui.setStatus(STATUS_KEY, undefined);
 			return;
@@ -400,23 +498,12 @@ export default function (pi: ExtensionAPI) {
 
 	const findRunningWorkerInWorktree = (worktreePath: string): WorkerJob | undefined => {
 		const target = canonicalizePath(worktreePath);
-		for (const jobId of activeWorkers.keys()) {
-			const job = jobs.get(jobId);
-			if (job && canonicalizePath(job.worktreePath) === target) {
-				return job;
-			}
-		}
-		return undefined;
+		return runningRecords().find((record) => canonicalizePath(record.job.worktreePath) === target)?.job;
 	};
 
-	const findRunningWorkerWithSession = (sessionId: string): WorkerJob | undefined => {
-		for (const jobId of activeWorkers.keys()) {
-			const job = jobs.get(jobId);
-			if (job && job.sessionId === sessionId) {
-				return job;
-			}
-		}
-		return undefined;
+	const findRunningWorkerWithSession = (sessionId: string, sessionFile?: string): WorkerJob | undefined => {
+		return runningRecords().find((record) =>
+			record.job.sessionId === sessionId || (sessionFile !== undefined && record.job.sessionFile === sessionFile))?.job;
 	};
 
 	const reconstructHistory = (ctx: ExtensionContext) => {
@@ -428,7 +515,7 @@ export default function (pi: ExtensionAPI) {
 				}
 				const details = entry.message.details as { job?: WorkerJob } | undefined;
 				const recorded = details?.job;
-				if (!recorded || activeWorkers.has(recorded.jobId)) continue;
+				if (!recorded || registry.workers.has(recorded.jobId)) continue;
 				const status: WorkerStatus = recorded.status === "running" ? "interrupted" : recorded.status;
 				jobs.set(recorded.jobId, { ...recorded, status });
 				continue;
@@ -437,23 +524,19 @@ export default function (pi: ExtensionAPI) {
 			if (entry.type === "custom_message" && entry.customType === WORKER_RESULT_CUSTOM_TYPE) {
 				const details = entry.details as WorkerResultDetails | undefined;
 				const recorded = details?.job;
-				if (!recorded || activeWorkers.has(recorded.jobId)) continue;
+				if (!recorded || registry.workers.has(recorded.jobId)) continue;
 				jobs.set(recorded.jobId, { ...recorded });
 			}
 		}
 	};
 
-	const terminateWorker = async (jobId: string, graceMs: number): Promise<void> => {
-		const active = activeWorkers.get(jobId);
-		if (!active) return;
-
-		const { child, waitForClose } = active;
-		if (child.exitCode !== null || child.signalCode !== null) {
+	const terminate = async (record: WorkerRecord, graceMs: number): Promise<void> => {
+		const { child, waitForClose } = record;
+		if (record.exited || child.exitCode !== null || child.signalCode !== null) {
 			await waitForClose;
 			return;
 		}
-
-		if (!active.killTimer) {
+		if (!record.killTimer) {
 			child.kill("SIGTERM");
 			const timer = setTimeout(() => {
 				if (child.exitCode === null && child.signalCode === null) {
@@ -461,26 +544,15 @@ export default function (pi: ExtensionAPI) {
 				}
 			}, graceMs);
 			timer.unref();
-			active.killTimer = timer;
+			record.killTimer = timer;
 		}
-
 		await waitForClose;
 	};
 
-	const spawnWorkerProcess = (
-		job: WorkerJob,
-		piArgs: string[],
-		stdinText: string,
-		ctx: ExtensionContext,
-	): void => {
+	const spawnWorkerProcess = (job: WorkerJob, piArgs: string[], stdinText: string, ctx: ExtensionContext): void => {
 		const invocation = getPiInvocation(piArgs);
 		const logStream = fs.createWriteStream(job.logFile, { encoding: "utf8", mode: 0o600 });
-		const stdoutCapture = createBoundedCapture();
-		const stderrCapture = createBoundedCapture();
-
-		logStream.write(
-			`# jobId=${job.jobId} sessionId=${job.sessionId} model=${job.model} cwd=${job.worktreePath}\n`,
-		);
+		logStream.write(`# jobId=${job.jobId} sessionId=${job.sessionId} model=${job.model} cwd=${job.worktreePath}\n`);
 		logStream.write(`# startedAt=${new Date(job.startedAt).toISOString()}\n\n`);
 
 		let child: ChildProcess;
@@ -504,36 +576,36 @@ export default function (pi: ExtensionAPI) {
 		jobs.set(job.jobId, job);
 
 		let resolveClose!: () => void;
-		const waitForClose = new Promise<void>((resolve) => {
-			resolveClose = resolve;
-		});
-		const active: ActiveWorker = { child, waitForClose };
-		activeWorkers.set(job.jobId, active);
+		const record: WorkerRecord = {
+			job,
+			child,
+			stdout: createBoundedCapture(),
+			stderr: createBoundedCapture(),
+			waitForClose: new Promise<void>((resolve) => {
+				resolveClose = resolve;
+			}),
+			exited: false,
+		};
+		registry.workers.set(job.jobId, record);
 		activeUiContext = ctx;
 		updateStatusBar(ctx);
 
-		let settled = false;
-		const finalize = (
-			code: number | null,
-			terminationSignal: NodeJS.Signals | null,
-			spawnError?: Error,
-		) => {
-			if (settled) return;
-			settled = true;
-
-			if (active.killTimer) {
-				clearTimeout(active.killTimer);
-				active.killTimer = undefined;
+		const finalize = (code: number | null, terminationSignal: NodeJS.Signals | null, spawnError?: Error) => {
+			if (record.exited) return;
+			record.exited = true;
+			if (record.killTimer) {
+				clearTimeout(record.killTimer);
+				record.killTimer = undefined;
 			}
-			activeWorkers.delete(job.jobId);
 
 			job.endedAt = Date.now();
 			job.exitCode = code;
 			job.terminationSignal = terminationSignal;
-
-			const wasKilled = killedByUser.delete(job.jobId);
-			if (wasKilled) {
+			if (record.stopRequested === "user") {
 				job.status = "killed";
+			} else if (record.stopRequested === "quit") {
+				job.status = "killed";
+				job.errorMessage = "Stopped because Pi quit";
 			} else if (spawnError) {
 				job.status = "failed";
 				job.errorMessage = spawnError.message;
@@ -551,73 +623,104 @@ export default function (pi: ExtensionAPI) {
 				`\n\n# finishedAt=${new Date(job.endedAt).toISOString()} status=${job.status} exitCode=${String(code)} signal=${String(terminationSignal)}\n`,
 			);
 			logStream.end();
-
-			updateStatusBar();
 			resolveClose();
 
-			if (isShuttingDown || wasKilled) {
+			if (record.stopRequested) {
+				// kill_worker reports the kill itself; on quit there is no session left to tell.
+				registry.workers.delete(job.jobId);
+				registry.deliver({ kind: "status", queue: false });
 				return;
 			}
-
-			const durationMs = job.endedAt - job.startedAt;
-			const formatted = formatWorkerCompletionMessage(
-				job,
-				durationMs,
-				stdoutCapture.getText(),
-				stderrCapture.getText(),
-				stdoutCapture.wasCapped(),
-			);
-
-			const notifyCompletion = async () => {
-				const metadata = await workerMetadata(pi, job, metadataController.signal).catch(() => ({}));
-				if (isShuttingDown) return;
-				const summary = formatMetadata(metadata);
-				const content = summary ? `Worker metadata: ${summary}\n\n${formatted.content}` : formatted.content;
-				pi.sendMessage(
-					{
-						customType: WORKER_RESULT_CUSTOM_TYPE,
-						content,
-						display: true,
-						details: { ...formatted.details, metadata },
-					},
-					{ triggerTurn: true, deliverAs: "followUp" },
-				);
-			};
-			const task = notifyCompletion();
-			metadataTasks.add(task);
-			void task.then(() => metadataTasks.delete(task), () => metadataTasks.delete(task));
+			registry.deliver({ kind: "worker-exit", jobId: job.jobId });
 		};
 
 		child.stdout?.on("data", (chunk: Buffer) => {
 			const text = chunk.toString("utf8");
-			stdoutCapture.append(text);
+			record.stdout.append(text);
 			logStream.write(text);
 		});
-
 		child.stderr?.on("data", (chunk: Buffer) => {
 			const text = chunk.toString("utf8");
-			stderrCapture.append(text);
+			record.stderr.append(text);
 			logStream.write(`[stderr] ${text}`);
 		});
-
-		child.on("error", (error) => {
-			finalize(null, null, error);
-		});
-
-		child.on("close", (code, terminationSignal) => {
-			finalize(code, terminationSignal);
-		});
-
+		child.on("error", (error) => finalize(null, null, error));
+		child.on("close", (code, terminationSignal) => finalize(code, terminationSignal));
 		child.stdin?.on("error", () => {
 			// Ignore EPIPE if the child exits before reading stdin.
 		});
 		child.stdin?.end(stdinText, "utf8");
 	};
 
-	pi.on("session_start", (_event, ctx) => {
-		isShuttingDown = false;
+	// Delivers a finished worker's result into this (active) session.
+	const deliverWorkerResult = async (jobId: string) => {
+		const record = registry.workers.get(jobId);
+		if (!record) return;
+		const { job } = record;
+		jobs.set(job.jobId, job);
+		updateStatusBar();
+		job.sessionFile ??= locateSessionFile(job.worktreePath, job.sessionId);
+		const durationMs = (job.endedAt ?? Date.now()) - job.startedAt;
+		const formatted = formatWorkerCompletionMessage(
+			job,
+			durationMs,
+			record.stdout.getText(),
+			record.stderr.getText(),
+			record.stdout.wasCapped(),
+		);
+		const metadata = await workerMetadata(job, ownerController.signal).catch(() => ({}));
+		if (!ownerActive) throw new Error("The session ended before the worker result was delivered.");
+		const summary = formatMetadata(metadata);
+		const content = summary ? `Worker metadata: ${summary}\n\n${formatted.content}` : formatted.content;
+		pi.sendMessage(
+			{
+				customType: WORKER_RESULT_CUSTOM_TYPE,
+				content,
+				display: true,
+				details: { ...formatted.details, job: { ...job }, metadata },
+			},
+			{ triggerTurn: true, deliverAs: "followUp" },
+		);
+		registry.workers.delete(jobId);
+		updateStatusBar();
+	};
+
+	const owner: RegistryOwner = {
+		isActive: () => ownerActive,
+		handle(item) {
+			switch (item.kind) {
+				case "worker-exit":
+					return deliverWorkerResult(item.jobId);
+				case "status":
+					updateStatusBar();
+					return undefined;
+				default:
+					return prWatch.handle(item);
+			}
+		},
+		reportError(item, error) {
+			if (item.kind === "worker-exit") registry.workers.delete(item.jobId);
+			const message = `orchestrate: could not deliver ${item.kind}: ${error instanceof Error ? error.message : String(error)}`;
+			if (activeUiContext?.hasUI) activeUiContext.ui.notify(message, "error");
+			else console.error(message);
+		},
+	};
+
+	pi.on("session_start", (event, ctx) => {
 		activeUiContext = ctx;
+		ownerActive = true;
+		ownerController = new AbortController();
+		for (const record of registry.workers.values()) jobs.set(record.job.jobId, record.job);
 		reconstructHistory(ctx);
+		const adopted = runningRecords().length;
+		const watching = registry.watches.size;
+		registry.attach(owner);
+		if ((adopted || watching) && ctx.hasUI && event?.reason && event.reason !== "startup") {
+			ctx.ui.notify(
+				`orchestrate: ${adopted} worker(s) and ${watching} PR watch(es) from before are still running; their results will arrive in this session.`,
+				"info",
+			);
+		}
 		updateStatusBar(ctx);
 	});
 
@@ -627,20 +730,21 @@ export default function (pi: ExtensionAPI) {
 		updateStatusBar(ctx);
 	});
 
-	pi.on("session_shutdown", async (_event, ctx) => {
-		isShuttingDown = true;
+	pi.on("session_shutdown", async (event, ctx) => {
+		ownerActive = false;
+		registry.detach(owner);
+		ownerController.abort();
 		if (ctx.hasUI) {
 			ctx.ui.setStatus(STATUS_KEY, undefined);
 		}
-		const runningIds = Array.from(activeWorkers.keys());
-		for (const jobId of runningIds) {
-			killedByUser.add(jobId);
-		}
-		metadataController.abort();
+		// /reload, /new, /resume and /fork replace the runtime in this process: leave workers and
+		// watches running for the next session's instance to adopt. Only quitting Pi stops them.
+		if (event?.reason && event.reason !== "quit") return;
+		const running = runningRecords();
+		for (const record of running) record.stopRequested = "quit";
 		await Promise.all([
-			stopPrWatches(),
-			Promise.allSettled(metadataTasks),
-			...runningIds.map((jobId) => terminateWorker(jobId, SHUTDOWN_GRACE_MS)),
+			prWatch.stopAll(),
+			...running.map((record) => terminate(record, SHUTDOWN_GRACE_MS)),
 		]);
 	});
 
@@ -683,7 +787,7 @@ export default function (pi: ExtensionAPI) {
 		name: "dispatch_worker",
 		label: "Dispatch Worker",
 		description:
-			"Non-blocking worker dispatch in an isolated git worktree. Spawns `pi -p [--model <model>] --session-id <sessionId>`, returns immediately with job metadata, and automatically wakes up this session with a `worker-result` message when the worker exits.",
+			"Non-blocking worker dispatch in an isolated git worktree. Spawns `pi -p [--model <model>] --session-id <sessionId>`, returns immediately with job metadata, and wakes up the active session with a `worker-result` message when the worker exits (also after /reload or /new; quitting Pi stops workers).",
 		promptSnippet: "Dispatch a non-blocking Pi worker in an isolated git worktree and wake up on completion",
 		promptGuidelines: [
 			"Use dispatch_worker to launch isolated implementer workers asynchronously; after dispatching, end your turn or continue independent work instead of polling.",
@@ -703,8 +807,9 @@ export default function (pi: ExtensionAPI) {
 				const model = resolvedModel ?? DEFAULT_MODEL_DISPLAY;
 				const thinking = params.thinking;
 				const tools = params.tools?.trim() || undefined;
+				const approveProject = params.approveProject ?? false;
 
-				const worktree = await ensureWorktree(pi, {
+				const worktree = await ensureWorktree({
 					cwd: ctx.cwd,
 					branch: params.branch,
 					worktreePath: params.worktreePath,
@@ -723,7 +828,7 @@ export default function (pi: ExtensionAPI) {
 				let jobId: string;
 				if (params.jobId?.trim()) {
 					jobId = params.jobId.trim();
-					if (jobs.has(jobId)) {
+					if (jobs.has(jobId) || registry.workers.has(jobId)) {
 						throw new Error(`Worker jobId "${jobId}" already exists. Choose a unique jobId or omit it.`);
 					}
 				} else if (issue) {
@@ -748,6 +853,7 @@ export default function (pi: ExtensionAPI) {
 				if (resolvedModel) piArgs.push("--model", resolvedModel);
 				if (thinking) piArgs.push("--thinking", thinking);
 				if (tools) piArgs.push("--tools", tools);
+				if (approveProject) piArgs.push("--approve");
 
 				const job: WorkerJob = {
 					jobId,
@@ -755,6 +861,8 @@ export default function (pi: ExtensionAPI) {
 					branch: worktree.branch,
 					model,
 					thinking,
+					tools,
+					approveProject,
 					sessionId,
 					worktreePath: worktree.worktreePath,
 					status: "running",
@@ -815,7 +923,7 @@ export default function (pi: ExtensionAPI) {
 		name: "resume_worker",
 		label: "Resume Worker",
 		description:
-			"Non-blocking rework dispatch that resumes an existing Pi worker session (`pi --session <sessionId> -p`) in its worktree and automatically wakes up this session with a `worker-result` message when finished.",
+			"Non-blocking rework dispatch that resumes an existing Pi worker session in its worktree (`pi --session <session file> -p`) and wakes up the active session with a `worker-result` message when finished. Refuses a session that was started in another directory.",
 		promptSnippet: "Resume a previous Pi worker session asynchronously with follow-up or defect instructions",
 		promptGuidelines: [
 			"Use resume_worker for rework when the worker's prior context is still small; otherwise use dispatch_worker with a fresh sessionId.",
@@ -836,8 +944,8 @@ export default function (pi: ExtensionAPI) {
 					);
 				}
 
-				const sessionId = params.sessionId?.trim() || priorJob?.sessionId;
-				if (!sessionId) {
+				const sessionArg = params.sessionId?.trim() || priorJob?.sessionFile || priorJob?.sessionId;
+				if (!sessionArg) {
 					throw new Error("Provide jobId or sessionId to identify the worker session to resume.");
 				}
 
@@ -857,7 +965,14 @@ export default function (pi: ExtensionAPI) {
 					throw new Error(`Worker "${existingInWorktree.jobId}" is already running in worktree ${worktreePath}.`);
 				}
 
-				const existingWithSession = findRunningWorkerWithSession(sessionId);
+				const { sessionFile, sessionId } = await planResumeSession({
+					sessionArg,
+					worktreePath,
+					baseCwd: ctx.cwd,
+					lookup: sessionLookup(worktreePath),
+				});
+
+				const existingWithSession = findRunningWorkerWithSession(sessionId, sessionFile);
 				if (existingWithSession) {
 					throw new Error(`Worker "${existingWithSession.jobId}" is already running with sessionId "${sessionId}".`);
 				}
@@ -865,7 +980,7 @@ export default function (pi: ExtensionAPI) {
 				let jobId: string;
 				if (params.newJobId?.trim()) {
 					jobId = params.newJobId.trim();
-					if (jobs.has(jobId)) {
+					if (jobs.has(jobId) || registry.workers.has(jobId)) {
 						throw new Error(`Worker jobId "${jobId}" already exists. Choose a unique newJobId or omit it.`);
 					}
 				} else if (priorJob) {
@@ -877,9 +992,14 @@ export default function (pi: ExtensionAPI) {
 
 				const modelOverride = params.model?.trim() || undefined;
 				const thinking = params.thinking;
-				const piArgs = ["--session", sessionId, "-p"];
+				const tools = priorJob?.tools;
+				const approveProject = params.approveProject ?? priorJob?.approveProject ?? false;
+				// Passing the file (not the ID) means Pi opens it directly and never prompts on stdin.
+				const piArgs = ["--session", sessionFile, "-p"];
 				if (modelOverride) piArgs.push("--model", modelOverride);
 				if (thinking) piArgs.push("--thinking", thinking);
+				if (tools) piArgs.push("--tools", tools);
+				if (approveProject) piArgs.push("--approve");
 
 				const job: WorkerJob = {
 					jobId,
@@ -887,7 +1007,10 @@ export default function (pi: ExtensionAPI) {
 					branch: priorJob?.branch,
 					model: modelOverride ?? priorJob?.model ?? "(session default)",
 					thinking: thinking ?? priorJob?.thinking,
+					tools,
+					approveProject,
 					sessionId,
+					sessionFile,
 					worktreePath,
 					status: "running",
 					startedAt: Date.now(),
@@ -901,7 +1024,7 @@ export default function (pi: ExtensionAPI) {
 
 				const summaryLines = [
 					`Resumed worker ${job.jobId} (status: running, pid: ${job.pid ?? "unknown"})`,
-					`Session: ${job.sessionId}`,
+					`Session: ${job.sessionId} (${sessionFile})`,
 					`Model: ${job.model}${job.thinking ? ` (thinking: ${job.thinking})` : ""}`,
 					...(job.branch ? [`Branch: ${job.branch}`] : []),
 					`Worktree: ${job.worktreePath}`,
@@ -946,7 +1069,8 @@ export default function (pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "list_workers",
 		label: "List Workers",
-		description: "List active and recently finished worker jobs tracked in this session.",
+		description:
+			"List running workers (including ones adopted from before a /reload or /new) and finished workers recorded in this session.",
 		promptSnippet: "Inspect active and finished orchestrate worker jobs",
 		parameters: ListWorkersParams,
 
@@ -989,16 +1113,18 @@ export default function (pi: ExtensionAPI) {
 
 		async execute(_toolCallId, params) {
 			const jobId = params.jobId.trim();
-			const job = jobs.get(jobId);
-			if (!activeWorkers.has(jobId)) {
+			const record = registry.workers.get(jobId);
+			if (!record || record.exited) {
+				const job = jobs.get(jobId);
 				const suffix = job ? ` (current status: ${job.status})` : "";
 				throw new Error(`Worker "${jobId}" is not running${suffix}.`);
 			}
 
-			killedByUser.add(jobId);
-			await terminateWorker(jobId, KILL_GRACE_MS);
+			record.stopRequested = "user";
+			await terminate(record, KILL_GRACE_MS);
 
-			const updated = jobs.get(jobId)!;
+			const updated = record.job;
+			jobs.set(jobId, updated);
 			const durationMs = (updated.endedAt ?? Date.now()) - updated.startedAt;
 			const text = [
 				`Killed worker ${updated.jobId} (pid: ${updated.pid ?? "unknown"}, duration: ${formatDuration(durationMs)})`,
@@ -1018,10 +1144,10 @@ export default function (pi: ExtensionAPI) {
 		name: "cleanup_worktree",
 		label: "Cleanup Worktree",
 		description:
-			"Explicitly remove a linked git worktree (and optionally its local branch) after its commits are pushed or merged. Refuses to remove the main worktree or any worktree with a running worker.",
+			"Explicitly remove a linked git worktree (and optionally its local branch) after its commits are pushed or merged. Refuses the main worktree, a worktree with a running worker, and deleting a branch whose commits are on no remote and in no merged PR unless discardUnpushed is set.",
 		promptSnippet: "Remove a finished worker's git worktree after its commits are pushed or merged",
 		promptGuidelines: [
-			"Use cleanup_worktree only after a worker's commits are pushed or merged (or intentionally discarded).",
+			"Use cleanup_worktree only after a worker's commits are pushed or merged; pass discardUnpushed only when the user agreed to throw the work away.",
 		],
 		parameters: CleanupWorktreeParams,
 
@@ -1045,26 +1171,47 @@ export default function (pi: ExtensionAPI) {
 					);
 				}
 
-				const repoRoot = await findRepoRoot(pi, ctx.cwd, signal);
-				const result = await removeWorktree(pi, {
-					cwd: repoRoot,
-					worktreePath: resolved,
-					force: params.force ?? false,
-					deleteBranch: params.deleteBranch ?? false,
-					knownBranch: job?.branch,
-					signal,
-				});
+				const repoRoot = await findRepoRoot(ctx.cwd, signal);
+				const entry = (await listWorktrees(repoRoot, signal)).find((worktree) => worktree.path === resolved);
+				const branch = entry?.branch ?? job?.branch;
+				const deleteBranch = params.deleteBranch ?? false;
 
-				const lines = [`Removed worktree: ${result.worktreePath}`];
-				if (result.deletedBranch) {
-					lines.push(`Deleted local branch: ${result.deletedBranch}`);
-				} else if (result.branchNote) {
-					lines.push(result.branchNote);
+				let verdict: Awaited<ReturnType<typeof assessBranchDeletion>> | undefined;
+				if (deleteBranch && branch) {
+					verdict = await assessBranchDeletion({
+						repoRoot,
+						branch,
+						signal,
+						mergedPrHeads: async () => {
+							const commands = commandRunner(repoRoot, signal);
+							const repo = await resolveRepository(commands);
+							const output = await commands.checked("gh", [
+								"pr", "list", "--repo", repo.selector, "--head", branch, "--state", "merged", "--json", "headRefOid", "--limit", "20",
+							]);
+							return (JSON.parse(output) as { headRefOid: string }[]).map((pr) => pr.headRefOid);
+						},
+					});
+					if (!verdict.safe && !params.discardUnpushed) {
+						throw new Error(`${verdict.reason} Push it first, or pass discardUnpushed=true to delete it anyway. Nothing was removed.`);
+					}
+				}
+
+				const removed = await removeWorktree({ cwd: ctx.cwd, worktreePath: resolved, force: params.force ?? false, signal });
+				const lines = [`Removed worktree: ${removed.worktreePath}`];
+				if (deleteBranch) {
+					if (!branch) {
+						lines.push("No branch name associated with the worktree.");
+					} else if (verdict?.missing) {
+						lines.push(verdict.reason);
+					} else {
+						await deleteLocalBranch(repoRoot, branch, signal);
+						lines.push(`Deleted local branch ${branch} (${verdict?.safe ? verdict.reason : "unpushed commits discarded"}).`);
+					}
 				}
 
 				return {
 					content: [{ type: "text", text: lines.join("\n") }],
-					details: result,
+					details: { ...removed, deletedBranch: deleteBranch && branch && !verdict?.missing ? branch : undefined },
 				};
 			});
 		},
