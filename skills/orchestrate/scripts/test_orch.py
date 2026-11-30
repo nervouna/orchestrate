@@ -245,7 +245,26 @@ class DeliveryRecordTest(SandboxTest):
         self.box.pr(11, "b" * 40, "8-y", body="## Summary\n")
         result = self.box.orch("delivery-record", "--pr", "11", "--rework", "0")
         self.assertEqual(result["_exit"], 1)
-        self.assertIn("no Delivery record table", result["error"])
+        self.assertIn("no valid Delivery record table", result["error"])
+        repaired = self.box.orch("delivery-record", "--pr", "11", "--rework", "0", "--repair")
+        self.assertEqual(repaired["_exit"], 0, repaired)
+        body = self.box.state()["prs"]["11"]["body"]
+        self.assertTrue(body.startswith("## Summary\n\n## Delivery record\n"))
+        self.assertIn("|  |  | 0 |  |  |  |\n", body)
+
+    def test_repair_rewrites_a_table_whose_line_breaks_were_lost(self):
+        # The reported failure: the line break after a row's closing pipe is gone.
+        mangled = PR_BODY.replace("|---|---|---|---|---|---|\n", "|---|---|---|---|---|---|")
+        self.box.pr(13, "c" * 40, "9-m", body=mangled)
+        refused = self.box.orch("delivery-record", "--pr", "13", "--rework", "1")
+        self.assertEqual(refused["_exit"], 1)
+        fixed = self.box.orch("delivery-record", "--pr", "13", "--rework", "1", "--model", "m", "--repair")
+        self.assertEqual(fixed["_exit"], 0, fixed)
+        body = self.box.state()["prs"]["13"]["body"]
+        self.assertTrue(body.startswith(PR_BODY.split("## Delivery record")[0]))
+        self.assertTrue(body.endswith("\n## Notes\n\nKeep this.\n"))
+        _, row = orch.fill_delivery_record(body, [None] * 6)
+        self.assertEqual(row[:3], ["m", "", "1"])
 
     def test_usage_fills_model_tokens_and_implementation_time(self):
         session = os.path.join(self.box.root, "session.jsonl")
@@ -325,6 +344,8 @@ class MergeAndCleanupTest(SandboxTest):
         failed = self.box.orch("merge", "--pr", "30", "--sha", head)
         self.assertEqual(failed["_exit"], 1)
         self.assertIn("Merge not confirmed", failed["error"])
+        self.assertEqual(self.box.state()["prs"]["31"]["baseRefName"], "30-feature")
+        self.assertEqual(self.box.state()["deleted_refs"], [])
         merged = self.box.orch("merge", "--pr", "30", "--sha", head)
         self.assertEqual(merged["_exit"], 0, merged)
         state = self.box.state()
@@ -335,6 +356,20 @@ class MergeAndCleanupTest(SandboxTest):
 
         wrong = self.box.orch("merge", "--pr", "30", "--sha", "0" * 40)
         self.assertEqual(wrong["_exit"], 1)
+
+    def test_an_already_merged_pr_still_moves_stacked_prs_before_its_branch_is_deleted(self):
+        _, head = self.branch_with_commit("32-done")
+        self.box.pr(32, head, "32-done")
+        self.box.pr(33, "8" * 40, "33-next", base="32-done")
+        state = self.box.state()
+        state["prs"]["32"]["state"] = "MERGED"
+        self.box.set_state(state)
+        result = self.box.orch("merge", "--pr", "32", "--sha", head, "--no-pull")
+        self.assertEqual(result["_exit"], 0, result)
+        self.assertTrue(result["alreadyMerged"])
+        self.assertEqual(result["retargeted"], [33])
+        self.assertEqual(self.box.state()["prs"]["33"]["baseRefName"], "main")
+        self.assertEqual(self.box.state()["deleted_refs"], ["32-done"])
 
     def test_cleanup_keeps_unpushed_work_unless_told_to_discard_it(self):
         worktree, _ = self.branch_with_commit("40-local", pushed=False)
@@ -356,6 +391,16 @@ class MergeAndCleanupTest(SandboxTest):
         self.assertEqual(result["_exit"], 0, result)
         self.assertIn("merged PR", result["verdict"]["reason"])
         self.assertTrue(result["branchDeleted"])
+
+    def test_cleanup_checks_a_detached_worktree_too(self):
+        worktree = os.path.join(self.box.root, "repo-worktrees", "detached")
+        sh(self.box.repo, "git", "worktree", "add", "-q", "--detach", worktree, "origin/main")
+        self.box.write("d.txt", "d\n", cwd=worktree)
+        self.box.commit("detached work", cwd=worktree)
+        refused = self.box.orch("cleanup", "--worktree", worktree)
+        self.assertEqual(refused["_exit"], 1)
+        self.assertIn("detached HEAD", refused["error"])
+        self.assertTrue(os.path.isdir(worktree))
 
     def test_cleanup_refuses_the_main_checkout(self):
         result = self.box.orch("cleanup", "--worktree", self.box.repo)
@@ -474,6 +519,18 @@ class MilestoneLeftoversBriefTest(SandboxTest):
         finally:
             sleeper.send_signal(signal.SIGTERM)
             sleeper.wait()
+
+    @unittest.skipIf(os.path.isdir("/proc/self"), "lsof is used only where /proc is missing")
+    def test_leftovers_fails_loudly_when_processes_cannot_be_listed(self):
+        fake_bin = os.path.join(self.box.root, "fake-lsof")
+        os.mkdir(fake_bin)
+        with open(os.path.join(fake_bin, "lsof"), "w") as handle:
+            handle.write("#!/bin/sh\necho 'lsof: operation not permitted' >&2\nexit 1\n")
+        os.chmod(os.path.join(fake_bin, "lsof"), 0o755)
+        self.box.env["PATH"] = fake_bin + os.pathsep + self.box.env["PATH"]
+        result = self.box.orch("leftovers")
+        self.assertEqual(result["_exit"], 1)
+        self.assertIn("Could not list processes", result["error"])
 
     def test_brief_fills_fixed_fields_and_lists_the_rest(self):
         out = os.path.join(self.box.root, "brief.md")

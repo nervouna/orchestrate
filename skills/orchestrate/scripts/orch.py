@@ -195,7 +195,8 @@ def list_worktrees(cwd):
 
 
 def table_cells(line):
-    return [cell.strip() for cell in re.split(r"(?<!\\)\|", line.strip().strip("|"))]
+    inner = re.sub(r"^\||\|$", "", line.strip())
+    return [cell.strip() for cell in re.split(r"(?<!\\)\|", inner)]
 
 
 def escape_cell(value):
@@ -232,6 +233,33 @@ def fill_delivery_record(body, values, overwrite=False):
         lines[i + 2] = "| " + " | ".join(updated) + " |" + (ending.group(0) if ending else "")
         return "".join(lines), updated
     return body, None
+
+
+DELIVERY_COMMENT = "<!-- Filled in by the orchestrator at merge with scripts/orch.py delivery-record. -->"
+
+
+def rewrite_delivery_section(body, values):
+    """Replace the Delivery record section (or append one) with a fresh table holding values."""
+    newline = "\r\n" if "\r\n" in body else "\n"
+    row = ["" if v is None else escape_cell(v) for v in values]
+    section = newline.join([
+        "## Delivery record", "", DELIVERY_COMMENT, "",
+        "| " + " | ".join(DELIVERY_HEADER) + " |",
+        "|" + "---|" * len(DELIVERY_HEADER),
+        "| " + " | ".join(row) + " |",
+        "",
+    ])
+    lines = body.splitlines(keepends=True)
+    start = next(
+        (i for i, line in enumerate(lines) if re.match(r"^##\s+Delivery record", line.rstrip(), re.I)),
+        None,
+    )
+    if start is None:
+        prefix = body if not body or body.endswith(("\n", "\r")) else body + newline
+        return prefix + newline + section, row
+    end = next((j for j in range(start + 1, len(lines)) if re.match(r"^#{1,2}\s", lines[j])), len(lines))
+    rest = "".join(lines[end:])
+    return "".join(lines[:start]) + section + (newline + rest if rest else ""), row
 
 
 def format_seconds(seconds):
@@ -290,7 +318,12 @@ def cmd_delivery_record(args, repo):
     ]
     body, row = fill_delivery_record(pr["body"] or "", values, args.overwrite)
     if row is None:
-        raise OrchError("The PR body has no Delivery record table (## Delivery record with the six-column header)")
+        if not args.repair:
+            raise OrchError(
+                "The PR body has no valid Delivery record table (## Delivery record with the six-column header); "
+                "pass --repair to rewrite that section with these values"
+            )
+        body, row = rewrite_delivery_section(pr["body"] or "", values)
     changed = body != (pr["body"] or "")
     if changed and not args.dry_run:
         with_body_file(body, lambda path: gh(["pr", "edit", str(args.pr), "--repo", repo.selector, "--body-file", path], repo.cwd))
@@ -434,17 +467,9 @@ def cmd_merge(args, repo):
     if pr["state"] == "OPEN":
         method = choose_merge_method(args.method, repo.api("") or {})
         result["method"] = method
-        # Deleting the head branch closes PRs stacked on it, so move them to this PR's base first.
-        dependents = []
-        if delete_branch:
-            dependents = gh_json(["pr", "list", "--repo", repo.selector, "--base", pr["headRefName"],
-                                  "--state", "open", "--json", "number"], repo.cwd) or []
         if args.dry_run:
-            result.update({"merged": False, "dryRun": True, "wouldRetarget": [d["number"] for d in dependents]})
+            result.update({"merged": False, "dryRun": True})
             return result
-        for dependent in dependents:
-            gh(["pr", "edit", str(dependent["number"]), "--repo", repo.selector, "--base", pr["baseRefName"]], repo.cwd)
-            result["retargeted"].append(dependent["number"])
         merge = gh(["pr", "merge", str(args.pr), "--repo", repo.selector, f"--{method}",
                     "--match-head-commit", sha], repo.cwd, LONG_TIMEOUT, check=False)
         confirmed = None
@@ -458,8 +483,17 @@ def cmd_merge(args, repo):
         result["mergeCommit"] = (confirmed.get("mergeCommit") or {}).get("oid")
     else:
         result["alreadyMerged"] = True
+        if args.dry_run:
+            result.update({"merged": True, "dryRun": True})
+            return result
     result["merged"] = True
     if delete_branch:
+        # Deleting the head branch closes PRs stacked on it, so move them to this PR's base first.
+        dependents = gh_json(["pr", "list", "--repo", repo.selector, "--base", pr["headRefName"],
+                              "--state", "open", "--json", "number"], repo.cwd) or []
+        for dependent in dependents:
+            gh(["pr", "edit", str(dependent["number"]), "--repo", repo.selector, "--base", pr["baseRefName"]], repo.cwd)
+            result["retargeted"].append(dependent["number"])
         deleted = gh(["api", "--hostname", repo.host, "-X", "DELETE",
                       f"repos/{repo.name}/git/refs/heads/{pr['headRefName']}"], repo.cwd, check=False)
         result["remoteBranchDeleted"] = deleted.returncode == 0
@@ -517,6 +551,11 @@ def cmd_cleanup(args, repo):
         verdict = assess_branch(root, branch, lambda: merged_pr_heads(repo, branch))
         if not verdict["safe"] and not args.discard_unpushed:
             raise OrchError(verdict["reason"] + ". Push it first, or pass --discard-unpushed to throw it away. Nothing was removed.")
+    elif entry and not branch and entry["head"] and not args.discard_unpushed:
+        on_remote = git(["for-each-ref", "--contains", entry["head"], "--format=%(refname)", "refs/remotes"], root, check=False)
+        if not on_remote.stdout.strip():
+            raise OrchError(f"{entry['path']} has a detached HEAD {entry['head'][:12]} that is on no remote. "
+                            "Push it first, or pass --discard-unpushed. Nothing was removed.")
     result = {"branch": branch, "worktreeRemoved": None, "branchDeleted": False, "verdict": verdict}
     if args.dry_run:
         result["dryRun"] = True
@@ -795,7 +834,11 @@ def process_cwds():
                 except OSError:
                     continue
         return result
-    output = run(["lsof", "-a", "-d", "cwd", "-u", str(os.getuid()), "-Fpn"], check=False).stdout
+    listing = run(["lsof", "-a", "-d", "cwd", "-u", str(os.getuid()), "-Fpn"], check=False)
+    output = listing.stdout
+    if not re.search(r"^p\d+$", output, re.M):
+        raise OrchError(f"Could not list processes with lsof (exit {listing.returncode}): "
+                        f"{listing.stderr.strip()[-300:] or 'no output'}; check by hand with ps")
     result, pid = {}, None
     for line in output.splitlines():
         if line.startswith("p"):
@@ -818,8 +861,11 @@ def cmd_leftovers(args, repo):
             hits.append((pid, real))
     processes = []
     for pid, cwd in sorted(hits):
-        ps = run(["ps", "-o", "ppid=,etime=,command=", "-p", str(pid)], check=False).stdout.strip()
+        listed = run(["ps", "-o", "ppid=,etime=,command=", "-p", str(pid)], check=False)
+        ps = listed.stdout.strip()
         if not ps:
+            if listed.stderr.strip():
+                raise OrchError(f"ps failed: {listed.stderr.strip()[-300:]}")
             continue
         ppid, etime, command = (ps.split(None, 2) + ["", ""])[:3]
         processes.append({"pid": pid, "ppid": int(ppid) if ppid.isdigit() else None, "elapsed": etime, "command": command, "cwd": cwd})
@@ -868,6 +914,7 @@ def build_parser():
     p.add_argument("--defects-review")
     p.add_argument("--defects-acceptance")
     p.add_argument("--overwrite", action="store_true", help="Replace cells that already have text.")
+    p.add_argument("--repair", action="store_true", help="If the section is missing or its table is broken, rewrite the section with these values.")
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(handler=cmd_delivery_record)
 
