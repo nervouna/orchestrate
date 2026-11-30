@@ -1,8 +1,20 @@
 # orchestrate
 
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 A cross-agent skill for running software projects through GitHub as an orchestrator: plan milestones as issues, write each issue as a spec, dispatch isolated implementer workers to deliver one PR per issue, independently re-run acceptance commands in review, merge, and release.
 
 Supports **Claude Code**, **Codex**, **Antigravity**, and **Pi Agent** from one repository managed with [`npx skills`](https://github.com/vercel-labs/skills).
+
+## Status
+
+- **For** people who already work with one of these coding agents and want it to act as the orchestrator of a GitHub project: it writes issues as specs, hands each one to an isolated worker, reviews and merges the resulting PRs, while they file issues and make product decisions.
+- **Early.** It was written for its author's own projects (the cost figures in `SKILL.md` come from the first one, 32 PRs). Expect the workflow text and the Pi extension's tool parameters to change.
+- **To run it** you need one of the four agents, `git`, and `gh` signed in with push access to the project. The Pi extension needs Node.js 22.19 or later; `scripts/usage.py` needs Python 3.9 or later.
+- **The agent acts with your credentials.** Under the standing grants you give it, it pushes branches, comments, merges and can publish releases. The Codex, Antigravity and Pi references describe the sandbox, permission and trust settings their workers need.
+- **Releases:** none. Install and update from `main` with `npx skills`.
+
+Bug reports and fixes are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). Report security problems privately as described in [SECURITY.md](SECURITY.md).
 
 ## Install
 
