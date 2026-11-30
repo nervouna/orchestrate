@@ -1,5 +1,6 @@
 # orchestrate
 
+[![CI](https://github.com/nervouna/orchestrate/actions/workflows/ci.yml/badge.svg)](https://github.com/nervouna/orchestrate/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 A cross-agent skill for running software projects through GitHub as an orchestrator: plan milestones as issues, write each issue as a spec, dispatch isolated implementer workers to deliver one PR per issue, independently re-run acceptance commands in review, merge, and release.
