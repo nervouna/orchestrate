@@ -487,6 +487,7 @@ def main():
     args = parse_args()
     summaries = []
     missing = []
+    seen_paths = set()
     for target in args.targets:
         try:
             conversation_id, path = resolve_transcript_path(target, args)
@@ -496,6 +497,11 @@ def main():
                 sys.exit(1)
             missing.append({"target": target, "error": str(error)})
             continue
+        # The same session named twice (by ID and by path, or by two jobs) is counted once.
+        real_path = os.path.realpath(path)
+        if real_path in seen_paths:
+            continue
+        seen_paths.add(real_path)
         summaries.append(summarize_transcript(conversation_id, path))
 
     payload = {

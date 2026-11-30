@@ -26,6 +26,7 @@ import {
 	resolveWorkerModel,
 	resolveWorkerSessionDir,
 	reviewMarker,
+	sessionUsageTargets,
 } from "./helpers.mjs";
 import {
 	assessBranchDeletion,
@@ -291,6 +292,49 @@ test("execCommand reports exit codes, timeouts, output caps and missing commands
 	const aborted = execCommand(process.execPath, ["-e", "setTimeout(() => {}, 10000)"], { signal: controller.signal });
 	controller.abort();
 	assert.equal((await aborted).killed, true);
+});
+
+test("execCommand's timeout stops descendants that hold the output pipes, and does not wait for them", async () => {
+	const alive = (pid) => {
+		try {
+			process.kill(pid, 0);
+			return true;
+		} catch {
+			return false;
+		}
+	};
+	const descendant = "setTimeout(() => {}, 3000)";
+	// The command starts a long-lived descendant that inherits stdout, then keeps running itself.
+	const running = `const c = require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(descendant)}], { stdio: "inherit" }); console.log("PID=" + c.pid); setTimeout(() => {}, 10000);`;
+	let started = Date.now();
+	const first = await execCommand(process.execPath, ["-e", running], { timeout: 300 });
+	assert.equal(first.killed, true);
+	assert.ok(Date.now() - started < 2000, `took ${Date.now() - started} ms`);
+	const firstPid = Number(first.stdout.match(/PID=(\d+)/)?.[1]);
+	await new Promise((resolve) => setTimeout(resolve, 100));
+	assert.equal(alive(firstPid), false);
+
+	// The command itself exits at once, leaving the descendant holding the pipes.
+	const exiting = `const c = require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(descendant)}], { stdio: "inherit" }); console.log("PID=" + c.pid);`;
+	started = Date.now();
+	const second = await execCommand(process.execPath, ["-e", exiting], { timeout: 300 });
+	assert.equal(second.killed, true);
+	assert.ok(Date.now() - started < 2000, `took ${Date.now() - started} ms`);
+	const secondPid = Number(second.stdout.match(/PID=(\d+)/)?.[1]);
+	await new Promise((resolve) => setTimeout(resolve, 100));
+	assert.equal(alive(secondPid), false);
+});
+
+test("delivery usage counts each session once, even when a resumed job shares it", () => {
+	const original = { jobId: "issue-7-r1", sessionId: "repo-issue-7-r1", worktreePath: "/wt" };
+	const resumed = { jobId: "issue-7-r2", sessionId: "repo-issue-7-r1", sessionFile: "/s/x_repo-issue-7-r1.jsonl", worktreePath: "/wt" };
+	const fresh = { jobId: "issue-7-r3", sessionId: "repo-issue-7-r2", worktreePath: "/wt" };
+	const locate = (_cwd, id) => (id === "repo-issue-7-r2" ? "/s/y_repo-issue-7-r2.jsonl" : undefined);
+	assert.deepEqual(sessionUsageTargets([original, resumed, fresh], ["repo-issue-7-r1", "manual"], locate), [
+		"/s/x_repo-issue-7-r1.jsonl",
+		"/s/y_repo-issue-7-r2.jsonl",
+		"manual",
+	]);
 });
 
 function fakeOwner(log, { active = true, fail } = {}) {
@@ -570,6 +614,12 @@ test("usage.py finds Pi sessions where Pi stores them, without machine-specific 
 		process.env.PI_CODING_AGENT_SESSION_DIR = path.join(root, "env-sessions");
 		piSession(path.join(root, "env-sessions", "2026-11-30T00-00-00-000Z_envs.jsonl"), "envs", cloneA, 11);
 		assert.equal(JSON.parse((await usage(["envs"], cloneA)).stdout).aggregate.input_tokens, 11);
+
+		// The same session named by ID and by path is counted once.
+		const envsFile = path.join(root, "env-sessions", "2026-11-30T00-00-00-000Z_envs.jsonl");
+		const once = JSON.parse((await usage(["envs", envsFile], cloneA)).stdout);
+		assert.equal(once.conversations.length, 1);
+		assert.equal(once.aggregate.input_tokens, 11);
 
 		// --allow-missing reports instead of failing.
 		const partial = JSON.parse((await usage(["--allow-missing", "envs", "nope"], cloneA)).stdout);
