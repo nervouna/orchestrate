@@ -652,3 +652,62 @@ test("usage.py finds Antigravity transcripts in every ~/.gemini app data dir tha
 		fs.rmSync(root, { recursive: true, force: true });
 	}
 });
+
+test("the JS rules and their copies in scripts/orch.py agree", async () => {
+	const header = "| Implementer model | Implementer tokens | Rework rounds | Dispatch to merge | Defects found in review | Defects found in acceptance |";
+	const rule = "|---|---|---|---|---|---|";
+	const record = (row, newline = "\n") => ["## Summary", "", "## Delivery record", "", header, rule, row, "", "## Notes", "x", ""].join(newline);
+	const bodies = [
+		[record("| | | | | 2 | |"), ["m|x", "10 (1 tool calls)", 0, "5m", null, null]],
+		[record("| | | | | | |", "\r\n"), ["m", null, 1, null, "none", "0"]],
+		[record("| a | | | | | |"), ["b", "2", 2, "1h", "1", "1"]],
+		[`## Delivery record\n\n## Other\n${header}\n${rule}\n| | | | | | |`, ["m", "1", 0, null, null, null]],
+		[record("|  |  |  |  |  |  |").replace(`${rule}\n`, rule), ["m", "1", 0, null, null, null]],
+	];
+	const bot = { login: "chatgpt-codex-connector[bot]" };
+	const state = (sha, status, flags = {}, user = bot, key = "code_review") =>
+		({ user, body: `<!-- codex-review-state:v1 ${JSON.stringify({ [key]: { commit_sha: sha, status, ...flags } })} -->` });
+	const finding = { user: bot, original_commit_id: "head", commit_id: "moved", path: "a.py", line: null, original_line: 4, body: "**P2 Badge  Fix it**\n\nMore." };
+	const since = Date.parse("2026-11-28T12:00:00Z");
+	const reaction = (at, user = bot) => ({ user, content: "+1", created_at: at });
+	const codex = [
+		[[state("previous", "completed"), state("head", "completed", {}, { login: "someone" })], [], []],
+		[[state("head", "completed")], [], []],
+		[[state("head", "completed", { has_any_findings: true, has_unresolved_findings: true })], [], []],
+		[[state("head", "completed"), state("head", "in_progress", {}, bot, "security_review")], [], []],
+		[[state("head", "failed")], [], []],
+		[[], [finding, { ...finding, in_reply_to_id: 1 }, { ...finding, user: { login: "someone" } }], []],
+		[[], [], [reaction("2026-11-28T12:00:10Z"), reaction("2026-11-28T11:00:00Z")]],
+		[[], [], [reaction("2026-11-28T11:00:00Z"), reaction("2026-11-28T12:00:10Z", { login: "someone" })]],
+		[[state("old", "completed")], [], [reaction("2026-11-28T12:00:10Z")]],
+	];
+	const statuses = ["passed", "skipped", "none", "findings", "failed", "pending"];
+	const gates = statuses.flatMap((ci) => statuses.map((codexStatus) => [ci, codexStatus]));
+
+	const scripts = path.join(path.dirname(new URL(import.meta.url).pathname), "..", "scripts");
+	const program = [
+		"import json, sys",
+		`sys.path.insert(0, ${JSON.stringify(scripts)})`,
+		"import orch",
+		"data = json.load(sys.stdin)",
+		"print(json.dumps({",
+		"  'bodies': [orch.fill_delivery_record(b, v)[0] for b, v in data['bodies']],",
+		"  'codex': [orch.parse_codex_review(c, i, r, 'head', data['since'] / 1000) for c, i, r in data['codex']],",
+		"  'gates': [orch.gate_outcome(ci, cx) for ci, cx in data['gates']],",
+		"}))",
+	].join("\n");
+	const input = JSON.stringify({ bodies, codex, gates, since });
+	const python = fs.existsSync("/usr/bin/python3") ? "/usr/bin/python3" : "python3";
+	const { execFileSync } = await import("node:child_process");
+	const py = JSON.parse(execFileSync(python, ["-B", "-c", program], { input, encoding: "utf8" }));
+
+	assert.deepEqual(py.bodies, bodies.map(([body, values]) => fillDeliveryRecord(body, values)));
+	assert.deepEqual(py.codex, codex.map(([comments, inline, reactions]) => parseCodexReview(comments, inline, reactions, "head", since)));
+	assert.deepEqual(
+		py.gates.map((gate) => ({ settled: gate.settled, gatesPassed: gate.gatesPassed, outcome: gate.settled ? gate.outcome : undefined })),
+		gates.map(([ci, codexStatus]) => {
+			const js = gateOutcome(ci, codexStatus);
+			return { settled: js.settled, gatesPassed: js.gatesPassed, outcome: js.settled ? js.outcome : undefined };
+		}),
+	);
+});

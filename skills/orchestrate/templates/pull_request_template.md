@@ -12,7 +12,7 @@ Closes #
 
 ## Delivery record
 
-<!-- Filled in by the orchestrator at merge. Each client reference says where its metrics come from. -->
+<!-- Filled in by the orchestrator at merge with scripts/orch.py delivery-record. -->
 
 | Implementer model | Implementer tokens | Rework rounds | Dispatch to merge | Defects found in review | Defects found in acceptance |
 |---|---|---|---|---|---|

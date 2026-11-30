@@ -27,6 +27,7 @@ If a future Antigravity release exposes explicit model IDs in `invoke_subagent`'
 - Fill [../templates/brief.md](../templates/brief.md) and pass it as `Prompt` to `invoke_subagent` with `Role: "Issue #<N> implementer"`, `TypeName: "self"`, `Model`, and `Workspace: "share"` (`"share"` creates a separate working copy sharing the parent's `.git` store like a git worktree; use `"branch"` only when `.git` storage itself must be cloned separately).
 - `invoke_subagent` runs in the background and returns `conversationId`. Record `conversationId` and end the turn (or continue independent work) without polling — Antigravity resumes the orchestrator automatically when the subagent replies.
 - Split network commands (`git fetch`, `git push`, `gh`) from sandboxed local build/test commands (`BypassSandbox: false`) with literal prefix-matchable arguments.
+- `python3 <skill-dir>/scripts/orch.py` calls `git` and `gh` itself, so it needs the network: add that literal prefix to the command allowlist and run it outside the sandbox. Use it for review comments, gates, the delivery record, merges and cleanup instead of composing `gh` commands with multi-line `--body` arguments, which can lose their line breaks on the way through the harness.
 - Dispatch separate `invoke_subagent` calls rather than `run_workflow(parallel(...))`, which cancels every sibling agent if one fails and closes agents on exit so they cannot be resumed for rework.
 
 ## Review, rework, merge, and cleanup
@@ -36,4 +37,4 @@ If a future Antigravity release exposes explicit model IDs in `invoke_subagent`'
 - **Rework**:
   - Small `last_context_tokens`: `send_message(Recipient="<conversationId>", Message="<defect brief>")`.
   - Large context: dispatch a fresh `invoke_subagent` on the PR branch; once the superseded subagent's commits are confirmed on `origin`, run `manage_subagents(Action="kill", ConversationIds=["<oldConversationId>"])` to delete its `share`/`branch` workspace (`transcript.jsonl` is preserved).
-- **Cleanup**: after the PR is merged (never before commits are pushed or merged), run `manage_subagents(Action="kill", ConversationIds=[...])`.
+- **Merge and cleanup**: `orch.py merge --pr N --sha <accepted head>`; then, never before commits are pushed or merged, `manage_subagents(Action="kill", ConversationIds=[...])`.

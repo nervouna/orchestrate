@@ -28,14 +28,34 @@ description: >-
 | Antigravity (`agy`) | [references/antigravity.md](references/antigravity.md) |
 | Pi Agent (`pi`) | [references/pi.md](references/pi.md) |
 
-**Templates and helpers** (relative to this `SKILL.md`): [templates/issue.md](templates/issue.md), [templates/brief.md](templates/brief.md), [templates/review.md](templates/review.md), [templates/pull_request_template.md](templates/pull_request_template.md), [scripts/usage.py](scripts/usage.py).
+**Templates and helpers** (relative to this `SKILL.md`): [templates/issue.md](templates/issue.md), [templates/brief.md](templates/brief.md), [templates/review.md](templates/review.md), [templates/pull_request_template.md](templates/pull_request_template.md), [scripts/orch.py](scripts/orch.py), [scripts/usage.py](scripts/usage.py).
+
+## Scripts: pass parameters, never hand-write the output
+
+[scripts/orch.py](scripts/orch.py) does the mechanical steps: run `python3 <skill-dir>/scripts/orch.py <command> --help` for its options, pass parameters, and read the one JSON object it prints. In Pi, use the extension's tools for worktrees, branch sync, gates, merge and cleanup (`dispatch_worker`, `sync_pr_branch`, `watch_pr`, `finalize_pr`, `cleanup_worktree`), and `orch.py` for the rest: `review`, `post`, `milestone-status`, `brief`, `leftovers`, and the delivery record cells `finalize_pr` does not fill.
+
+| Step | Command |
+|---|---|
+| Worker worktree `<N>-<slug>` from `origin/main` | `orch.py worktree --issue N` |
+| Brief with its fixed fields filled | `orch.py brief --issue N --branch <N>-<slug> --out /tmp/brief-N.md` |
+| Merge `main` into a PR branch, no rebase | `orch.py sync --branch <N>-<slug>` |
+| CI and Codex status of the PR head | `orch.py gates --pr N` (add `--wait 900` to block until settled) |
+| Processes left in worker worktrees | `orch.py leftovers` |
+| Review comment, posted once per head | `orch.py review --pr N --sha SHA --verdict accepted --item … --result pass --evidence …` |
+| Delivery record row | `orch.py delivery-record --pr N --usage <sessions> --rework K --dispatched-at <ISO time> …` (`--repair` rewrites a missing or broken table) |
+| Merge with an allowed method | `orch.py merge --pr N --sha SHA` |
+| Worktree and local branch after merge | `orch.py cleanup --branch <N>-<slug>` |
+| Milestone status | `orch.py milestone-status --milestone M --out /tmp/status.md`, fill it in, then `orch.py post --issue <tracking issue> --body-file /tmp/status.md --marker status-M` |
+
+- Never write a table, a review comment or a delivery record by hand when a command above produces it.
+- Never pass multi-line text to `gh` as an argument (`--body "…"`): shells and agent harnesses drop or mangle line breaks, which breaks Markdown tables. Write the text to a file and pass `--body-file` (issues, PRs, comments alike), or use `orch.py post`.
 
 ## Setup (once per project)
 
 1. **Grants.** Ask which standing permissions the user gives for this repo, explicitly: push, create issues and comments, dispatch without showing each spec, merge, tag and publish releases (for example only while the repo is private). Record them in the project's instructions (`AGENTS.md`, `CLAUDE.md`, or `.agents/rules/` / project memory) so later sessions and workers see them. Without a grant, show and ask. Making a repo public stays with the user.
 2. **Repo docs.** `AGENTS.md` / `CLAUDE.md` holds what implementers need about this project only (architecture, build and test commands, environment findings, project rules, optional pinned worker models) and one line saying it is developed with the `orchestrate` skill. Copy [templates/pull_request_template.md](templates/pull_request_template.md) to `.github/pull_request_template.md`.
 3. **Manual steps and client prerequisites first.** Before the user leaves, list and get done every step that needs them at the machine: `gh auth status`, OS permission grants, keychain prompts, signing setup, logins, plus the setup checks in your client reference. Check that the environment can run the tests (a locked screen blocks desktop tests: implementers open draft PRs with those items marked pending, and they are run later).
-4. **Milestones** are GitHub milestones, each with a tracking issue (a checklist). At a release or milestone end, post a status comment there: done items with evidence and links, open items with whose call they are.
+4. **Milestones** are GitHub milestones, each with a tracking issue (a checklist). At a release or milestone end, post a status comment there: done items with evidence and links, open items with whose call they are (`orch.py milestone-status` drafts it).
 
 ## Orchestrator context
 
@@ -77,28 +97,28 @@ Follow your client reference for the dispatch mechanism, and enforce these invar
 In order:
 
 1. Read the report and the PR's Acceptance and Deviations.
-2. Check out `<N>-<slug>` (or a temporary worktree). If `main` moved, merge `origin/main` into the PR branch without rebasing (in Pi, use `sync_pr_branch`). Conflicts that need no decision (keep both sides, combine docs): resolve yourself in that merge commit. Conflicts that need a choice: send back to the implementer.
+2. Check out `<N>-<slug>` (or a temporary worktree). If `main` moved, merge `origin/main` into the PR branch without rebasing (`orch.py sync`; in Pi, `sync_pr_branch`). Conflicts that need no decision (keep both sides, combine docs): resolve yourself in that merge commit. Conflicts that need a choice: send back to the implementer.
 3. **Re-run every acceptance command yourself on the merged result**, then switch the orchestrator workspace back to `main`. In the first project all three defects were found this way, while every implementer report said "all pass".
 4. Spot-check the key diffs (`gh pr diff <PR> --name-only`, then the risky files only).
 5. UI: implementers cannot see the screen. Look yourself at a capture of the app's own window, not the whole desktop.
-6. Leftover tasks and processes: check `ps -axo pid,ppid,etime,command` (plus any client task list); stop what the implementer left running.
+6. Leftover tasks and processes: run `orch.py leftovers` (plus any client task list); stop what the implementer left running.
 7. Each deviation: accept with a reason, or send back. A deviation caused by a wrong spec is the orchestrator's error; say so.
-8. Post a review comment ([templates/review.md](templates/review.md)): commit, evidence, verdict.
+8. Post the review comment with `orch.py review` (the format of [templates/review.md](templates/review.md)): commit, one line of evidence per acceptance item, verdict.
 
 **Rework.** Write a precise defect brief: what failed, the command and its output, what is asked. If the implementer's context is still small, resume it; otherwise dispatch a fresh implementer on the PR branch, since a resumed large context is re-read on every turn. If rework keeps failing, ask the user before writing the code yourself.
 
 ## Merge
 
-- Merge only after an "accepted" review (and any required CI / automated review gates). Before the first merge check `gh api repos/<owner>/<repo> --jq '{squash:.allow_squash_merge,merge:.allow_merge_commit,rebase:.allow_rebase_merge}'`. Use the method the project's instructions name; otherwise squash if allowed, else a merge commit (`gh pr merge --merge`).
-- Fill the delivery record in the PR body using the actual resolved implementer model ID(s) (never tier aliases), total tokens and tool calls, rework rounds, dispatch-to-merge time (with implementation duration), defects found in review and in acceptance. Your client reference says where each metric comes from (`scripts/usage.py` covers Pi and Antigravity only).
-- Clean up the implementer workspace only after its commits are pushed or merged (see your client reference).
+- Merge only after an "accepted" review (and any required CI / automated review gates, `orch.py gates`). `orch.py merge --pr N --sha <accepted head>` refuses any other head, uses the method the project's instructions name (`--method`) or else squash if allowed, else a merge commit, moves PRs stacked on the branch to `main` before deleting it, and confirms the merge.
+- Fill the delivery record with `orch.py delivery-record`: the actual resolved implementer model ID(s) (never tier aliases), total tokens and tool calls, rework rounds, dispatch-to-merge time (with implementation duration), defects found in review and in acceptance. `--usage` reads Pi, Codex and Antigravity sessions through `scripts/usage.py`; your client reference says where other numbers come from.
+- Clean up the implementer workspace only after its commits are pushed or merged (`orch.py cleanup` checks; see your client reference).
 
 ## Release
 
 1. On the exact commit to tag: unit tests and the release build.
 2. Heavy acceptance (desktop, end to end) only if code changed since its last full pass on `main` or on a merged PR result; a docs-only delta needs no re-run.
 3. Tag and publish (a pre-release while unfinished), then download the published artifact again and verify it (checksum, signature, contents).
-4. Post the status comment on the tracking issue.
+4. Post the status comment on the tracking issue (`orch.py milestone-status`, then `orch.py post`).
 
 ## Metrics
 

@@ -1,3 +1,5 @@
+<!-- scripts/orch.py review renders and posts this; do not write the table by hand. -->
+
 ## Orchestrator review: <accepted | changes requested (rework round N) | on hold for REASON>
 
 On `<sha>`. <`main` merged in as `<sha>`: which conflicts and how they were resolved; or: the branch is up to date.>

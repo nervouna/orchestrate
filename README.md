@@ -10,7 +10,7 @@ Supports **Claude Code**, **Codex**, **Antigravity**, and **Pi Agent** from one 
 
 - **For** people who already work with one of these coding agents and want it to act as the orchestrator of a GitHub project: it writes issues as specs, hands each one to an isolated worker, reviews and merges the resulting PRs, while they file issues and make product decisions.
 - **Early.** It was written for its author's own projects (the cost figures in `SKILL.md` come from the first one, 32 PRs). Expect the workflow text and the Pi extension's tool parameters to change.
-- **To run it** you need one of the four agents, `git`, and `gh` signed in with push access to the project. The Pi extension needs Node.js 22.19 or later; `scripts/usage.py` needs Python 3.9 or later.
+- **To run it** you need one of the four agents, `git`, and `gh` signed in with push access to the project. The Pi extension needs Node.js 22.19 or later; the scripts in `scripts/` need Python 3.9 or later.
 - **The agent acts with your credentials.** Under the standing grants you give it, it pushes branches, comments, merges and can publish releases. The Codex, Antigravity and Pi references describe the sandbox, permission and trust settings their workers need.
 - **Releases:** none. Install and update from `main` with `npx skills`.
 
@@ -67,7 +67,9 @@ skills/orchestrate/
 │   ├── review.md
 │   └── pull_request_template.md
 ├── scripts/
-│   └── usage.py              # Session/transcript usage summary (Pi and Antigravity only)
+│   ├── orch.py               # Mechanical workflow steps (worktrees, gates, review, delivery record, merge, cleanup)
+│   ├── usage.py              # Session usage summary (Pi, Codex and Antigravity)
+│   └── test_orch.py
 └── pi-extension/
     ├── package.json          # Pi package manifest (extensions only)
     ├── index.ts
@@ -84,7 +86,7 @@ skills/orchestrate/
 
 ```sh
 node --test skills/orchestrate/pi-extension/index.test.mjs skills/orchestrate/pi-extension/runtime.test.mjs
-python3 -m py_compile skills/orchestrate/scripts/usage.py
+python3 -m unittest discover -s skills/orchestrate/scripts
 ```
 
 ## License

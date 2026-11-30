@@ -301,7 +301,6 @@ export function registerPrDelivery(
 
 				if (open) {
 					const merge = ["pr", "merge", ...prArgs, `--${mergeMethod}`, "--match-head-commit", targetHeadSha];
-					if (deleteBranch) merge.push("--delete-branch");
 					const outcome = await commands.run("gh", merge, { timeout: LONG_TIMEOUT_MS });
 					const confirmed = await readPullRequest(commands, repo.selector, pr.number);
 					if (confirmed.state !== "MERGED" || confirmed.headRefOid !== targetHeadSha) {
@@ -309,6 +308,25 @@ export function registerPrDelivery(
 					}
 					notes.push(`Merged with --${mergeMethod}.`);
 					if (outcome.code !== 0) notes.push(`Merge confirmed, but gh reported: ${outcome.stderr.trim().slice(-500)}`);
+				}
+
+				// Deleting the head branch closes PRs stacked on it, so move them to this PR's base first,
+				// and only once the merge is confirmed.
+				if (deleteBranch && !pr.isCrossRepository && !isProtectedBranch(pr.headRefName)) {
+					try {
+						// Every page: gh pr list stops at 30 by default.
+						const stacked = await githubApi(commands, repo, `pulls?state=open&base=${encodeURIComponent(pr.headRefName)}`) as { number: number }[];
+						for (const dependent of stacked) {
+							await commands.checked("gh", ["pr", "edit", String(dependent.number), "--repo", repo.selector, "--base", pr.baseRefName]);
+							notes.push(`Moved stacked PR #${dependent.number} to ${pr.baseRefName}.`);
+						}
+						const deleted = await commands.run("gh", [
+							"api", "--hostname", repo.host, "-X", "DELETE", `repos/${repo.name}/git/refs/heads/${pr.headRefName}`,
+						]);
+						if (deleted.code === 0) notes.push(`Deleted remote branch ${pr.headRefName}.`);
+					} catch (error) {
+						notes.push(`Remote branch kept: ${error instanceof Error ? error.message : String(error)}`);
+					}
 				}
 
 				if (params.pullMain ?? true) {

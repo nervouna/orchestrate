@@ -42,13 +42,14 @@ export interface PullRequest {
 	number: number;
 	headRefOid: string;
 	headRefName: string;
+	baseRefName: string;
 	isCrossRepository: boolean;
 	state: string;
 	body: string;
 }
 
 export async function readPullRequest(commands: Commands, repo: string, number: number): Promise<PullRequest> {
-	const fields = "number,headRefOid,headRefName,isCrossRepository,state,body";
+	const fields = "number,headRefOid,headRefName,baseRefName,isCrossRepository,state,body";
 	return JSON.parse(await commands.checked("gh", ["pr", "view", String(number), "--repo", repo, "--json", fields]));
 }
 
