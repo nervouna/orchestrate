@@ -103,14 +103,23 @@ if (cmd === "pr" && sub === "checks") {
 	out(state.checks);
 }
 if (cmd === "pr" && sub === "comment") { state.comments.push({ body: flag("--body") }); save(); process.exit(0); }
-if (cmd === "pr" && sub === "edit") { state.pr.body = flag("--body"); save(); process.exit(0); }
-if (cmd === "pr" && sub === "list") out([]);
+
+if (cmd === "pr" && sub === "list") {
+	if (flag("--base")) out((state.stacked ?? []).filter((p) => p.baseRefName === flag("--base")));
+	out([]);
+}
 if (cmd === "pr" && sub === "merge") {
 	if (state.failMerge) { state.failMerge = false; save(); process.stderr.write("GraphQL: Base branch was modified"); process.exit(1); }
 	state.pr.state = "MERGED"; state.mergedWith = args.find((a) => ["--squash", "--merge", "--rebase"].includes(a)); save(); process.exit(0);
 }
+if (cmd === "pr" && sub === "edit" && flag("--base")) {
+	const stacked = (state.stacked ?? []).find((p) => String(p.number) === args[2]);
+	if (stacked) { stacked.baseRefName = flag("--base"); save(); process.exit(0); }
+}
+if (cmd === "pr" && sub === "edit") { state.pr.body = flag("--body"); save(); process.exit(0); }
 if (cmd === "api") {
 	const endpoint = args.find((a) => a.startsWith("repos/"));
+	if (args.includes("DELETE")) { state.deletedRefs = [...(state.deletedRefs ?? []), endpoint.split("/").pop()]; save(); process.exit(0); }
 	if (endpoint === "repos/owner/repo") out(state.repo);
 	if (/\\/issues\\/\\d+\\/comments/.test(endpoint)) out([state.comments]);
 	if (/\\/(pulls\\/\\d+\\/comments|issues\\/\\d+\\/reactions)/.test(endpoint)) out([[]]);
@@ -251,11 +260,12 @@ test("PR tools: gate outcomes, merge refusal before writes, one review per head,
 		git(prWorktree, "merge-base", "--is-ancestor", "origin/main", "HEAD");
 
 		const shim = installGhShim(root, {
-			pr: { number: 10, headRefOid: head, headRefName: "10-pr", isCrossRepository: false, state: "OPEN", body: "## Summary\n" },
+			pr: { number: 10, headRefOid: head, headRefName: "10-pr", baseRefName: "main", isCrossRepository: false, state: "OPEN", body: "## Summary\n" },
 			checks: [],
 			comments: [],
 			repo: { allow_squash_merge: false, allow_merge_commit: true, allow_rebase_merge: false },
 			failMerge: true,
+			stacked: [{ number: 15, baseRefName: "10-pr" }],
 		});
 
 		// No CI checks after the grace period settles the watch without passing it.
@@ -275,8 +285,11 @@ test("PR tools: gate outcomes, merge refusal before writes, one review per head,
 			pi.tools.finalize_pr.execute("f1", { prNumber: 10, expectedHeadSha: head, reviewBody: review }, undefined, undefined, ctx),
 			/Merge not confirmed/,
 		);
+		assert.equal(shim.read().stacked[0].baseRefName, "10-pr", "a failed merge must not move stacked PRs");
 		const done = await pi.tools.finalize_pr.execute("f2", { prNumber: 10, expectedHeadSha: head, reviewBody: review }, undefined, undefined, ctx);
 		const state = shim.read();
+		assert.equal(state.stacked[0].baseRefName, "main");
+		assert.deepEqual(state.deletedRefs, ["10-pr"]);
 		assert.equal(state.comments.length, 1);
 		assert.equal(state.mergedWith, "--merge");
 		assert.match(done.content[0].text, /already posted; not posted again/);
