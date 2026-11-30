@@ -19,9 +19,16 @@ export function createMutex() {
 	};
 }
 
+const KILL_GRACE_MS = 5000;
+const CLOSE_GRACE_MS = 500;
+
 // Runs a command without a shell, like Pi's own exec, but without depending on an extension
 // runtime: background work started by one session must keep working after /reload or /new
 // invalidate that session's `pi` handle.
+//
+// On POSIX the command gets its own process group, and a timeout or abort signals the whole
+// group: a descendant that inherited stdout or stderr (a git transport, a hook) would otherwise
+// keep the pipes open, and "close" would wait for it however long it runs.
 export function execCommand(command, args, options = {}) {
 	const { cwd, timeout = 30_000, signal, maxBuffer = 16 * 1024 * 1024 } = options;
 	return new Promise((resolve) => {
@@ -35,26 +42,53 @@ export function execCommand(command, args, options = {}) {
 		let done = false;
 		let timeoutTimer;
 		let forceKillTimer;
+		let closeTimer;
+		let exitCode;
 		let child;
+		const groupKill = process.platform !== "win32";
 
 		const finish = (code, extraStderr) => {
 			if (done) return;
 			done = true;
 			clearTimeout(timeoutTimer);
 			clearTimeout(forceKillTimer);
+			clearTimeout(closeTimer);
 			signal?.removeEventListener("abort", kill);
 			stdout += stdoutDecoder.end();
 			stderr += stderrDecoder.end();
 			if (extraStderr) stderr += extraStderr;
 			resolve({ stdout, stderr, code, killed, truncated });
 		};
+		const signalTree = (name) => {
+			if (groupKill && child.pid !== undefined) {
+				try {
+					process.kill(-child.pid, name);
+					return;
+				} catch {
+					// The group is gone; fall back to the child itself.
+				}
+			}
+			if (child.exitCode === null && child.signalCode === null) child.kill(name);
+		};
+		// Once stopped, stop waiting for pipes a descendant may still hold.
+		const finishAfterClose = () => {
+			clearTimeout(closeTimer);
+			closeTimer = setTimeout(() => {
+				child.stdout?.destroy();
+				child.stderr?.destroy();
+				finish(exitCode ?? 1);
+			}, CLOSE_GRACE_MS);
+			closeTimer.unref?.();
+		};
 		function kill() {
 			if (killed || !child) return;
 			killed = true;
-			child.kill("SIGTERM");
+			signalTree("SIGTERM");
+			if (exitCode !== undefined) finishAfterClose();
 			forceKillTimer = setTimeout(() => {
-				if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-			}, 5000);
+				signalTree("SIGKILL");
+				finishAfterClose();
+			}, KILL_GRACE_MS);
 			forceKillTimer.unref?.();
 		}
 		const take = (chunk) => {
@@ -70,7 +104,7 @@ export function execCommand(command, args, options = {}) {
 		};
 
 		try {
-			child = spawn(command, args, { cwd, shell: false, stdio: ["ignore", "pipe", "pipe"] });
+			child = spawn(command, args, { cwd, shell: false, stdio: ["ignore", "pipe", "pipe"], detached: groupKill });
 		} catch (error) {
 			finish(127, error instanceof Error ? error.message : String(error));
 			return;
@@ -84,6 +118,10 @@ export function execCommand(command, args, options = {}) {
 			if (kept) stderr += stderrDecoder.write(kept);
 		});
 		child.on("error", (error) => finish(127, error.message));
+		child.on("exit", (code) => {
+			exitCode = code ?? 1;
+			if (killed) finishAfterClose();
+		});
 		child.on("close", (code) => finish(code ?? 1));
 		if (signal) {
 			if (signal.aborted) kill();
@@ -382,6 +420,26 @@ export function fillDeliveryRecord(body, values) {
 		return lines.join("");
 	}
 	return body;
+}
+
+// One usage target per session. A resumed job shares its session, and its session file, with the
+// job it resumed, so listing every job would count that session once per round.
+export function sessionUsageTargets(jobs, sessionIds = [], locate) {
+	const bySession = new Map();
+	for (const job of jobs) {
+		const entries = bySession.get(job.sessionId) ?? [];
+		entries.push(job);
+		bySession.set(job.sessionId, entries);
+	}
+	const targets = [];
+	for (const [sessionId, sessionJobs] of bySession) {
+		const withFile = sessionJobs.find((job) => job.sessionFile);
+		targets.push(withFile?.sessionFile ?? locate?.(sessionJobs[0].worktreePath, sessionId) ?? sessionId);
+	}
+	for (const sessionId of sessionIds) {
+		if (!bySession.has(sessionId)) targets.push(sessionId);
+	}
+	return [...new Set(targets)];
 }
 
 export function resolveWorkerModel(requestedModel, env = process.env) {

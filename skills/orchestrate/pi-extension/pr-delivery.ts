@@ -23,6 +23,7 @@ import {
 	resolveExpectedHeadSha,
 	resolveUsageScriptPath,
 	reviewMarker,
+	sessionUsageTargets,
 } from "./helpers.mjs";
 import {
 	canonicalizePath,
@@ -59,10 +60,6 @@ async function readUsage(commands: Commands, targets: string[], cwd?: string): P
 	const args = [usageScript, "--allow-missing"];
 	if (cwd) args.push("--cwd", cwd);
 	return JSON.parse(await commands.checked("python3", [...args, "--", ...targets], { timeout: 60_000 }));
-}
-
-function usageTarget(job: Job, locate?: SessionLocator) {
-	return job.sessionFile ?? locate?.(job.worktreePath, job.sessionId) ?? job.sessionId;
 }
 
 export async function workerMetadata(job: Job, signal: AbortSignal) {
@@ -271,11 +268,7 @@ export function registerPrDelivery(
 
 				// Delivery record: fills only empty cells, so a retry is harmless; usage problems never block the merge.
 				if (sessions.length) {
-					const covered = new Set(selected.map((job) => job.sessionId));
-					const targets = [
-						...selected.map((job) => usageTarget(job, locateSessionFile)),
-						...sessions.filter((sessionId) => !covered.has(sessionId)),
-					];
+					const targets = sessionUsageTargets(selected, sessions, locateSessionFile);
 					try {
 						const usage = await readUsage(commands, targets);
 						if (usage.missing?.length) {
