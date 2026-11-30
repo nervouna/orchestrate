@@ -27,7 +27,7 @@ Then read `AGENTS.md` (or `CLAUDE.md`) in full, `.github/pull_request_template.m
 2. Make the smallest change that satisfies the spec.
 3. Run every acceptance command of the issue.
 4. Commit (Conventional Commits, English, no attribution or co-author lines), then push with `git push -u origin <N>-<slug>`.
-5. Open a PR against `main` with `gh pr create`, following the PR template: `Closes #<N>`, every acceptance item with its actual result (trimmed output, failures included), deviations. Leave the delivery record empty. Do not merge.
+5. Open a PR against `main` with `gh pr create --body-file <file>` (write the body to a file outside the worktree; never pass multi-line text with `--body`, which can lose line breaks and break the tables), following the PR template: `Closes #<N>`, every acceptance item with its actual result (trimmed output, failures included), deviations. Leave the delivery record empty. Do not merge.
 
 ## Rules
 

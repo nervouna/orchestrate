@@ -32,7 +32,7 @@ description: >-
 
 ## Scripts: pass parameters, never hand-write the output
 
-[scripts/orch.py](scripts/orch.py) does the mechanical steps: run `python3 <skill-dir>/scripts/orch.py <command> --help` for its options, pass parameters, and read the one JSON object it prints. In Pi, the extension's tools cover the same steps; use those there.
+[scripts/orch.py](scripts/orch.py) does the mechanical steps: run `python3 <skill-dir>/scripts/orch.py <command> --help` for its options, pass parameters, and read the one JSON object it prints. In Pi, use the extension's tools for worktrees, branch sync, gates, merge and cleanup (`dispatch_worker`, `sync_pr_branch`, `watch_pr`, `finalize_pr`, `cleanup_worktree`), and `orch.py` for the rest: `review`, `post`, `milestone-status`, `brief`, `leftovers`, and the delivery record cells `finalize_pr` does not fill.
 
 | Step | Command |
 |---|---|
@@ -42,7 +42,7 @@ description: >-
 | CI and Codex status of the PR head | `orch.py gates --pr N` (add `--wait 900` to block until settled) |
 | Processes left in worker worktrees | `orch.py leftovers` |
 | Review comment, posted once per head | `orch.py review --pr N --sha SHA --verdict accepted --item … --result pass --evidence …` |
-| Delivery record row | `orch.py delivery-record --pr N --usage <sessions> --rework K --dispatched-at <ISO time> …` |
+| Delivery record row | `orch.py delivery-record --pr N --usage <sessions> --rework K --dispatched-at <ISO time> …` (`--repair` rewrites a missing or broken table) |
 | Merge with an allowed method | `orch.py merge --pr N --sha SHA` |
 | Worktree and local branch after merge | `orch.py cleanup --branch <N>-<slug>` |
 | Milestone status | `orch.py milestone-status --milestone M --out /tmp/status.md`, fill it in, then `orch.py post --issue <tracking issue> --body-file /tmp/status.md --marker status-M` |
