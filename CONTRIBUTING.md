@@ -14,8 +14,11 @@ Run these before opening a pull request:
 
 ```sh
 node --test skills/orchestrate/pi-extension/index.test.mjs skills/orchestrate/pi-extension/runtime.test.mjs
-/usr/bin/python3 -m unittest discover -s skills/orchestrate/scripts   # or any Python 3.9+
+/usr/bin/python3 -m py_compile skills/orchestrate/scripts/*.py               # or any Python 3.9+
+/usr/bin/python3 -m unittest discover -s skills/orchestrate/scripts
 ```
+
+CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs these same checks on every pull request and on every push to `main`, with Node.js 24 and Python 3.9 and without Pi, so `runtime.test.mjs` is skipped there.
 
 - The tests need Node.js 22.19 or later (they import the `.ts` files directly), `git`, and Python 3. `runtime.test.mjs` drives the extension with a stand-in for Pi and `gh`; it is skipped when Pi (`@earendil-works/pi-coding-agent`) is not installed globally.
 - If you change the extension, also check that Pi loads it: `pi -ne -e skills/orchestrate/pi-extension/index.ts --list-models` must not print `Failed to load extension`.
