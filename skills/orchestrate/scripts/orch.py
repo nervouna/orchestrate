@@ -28,6 +28,17 @@ import usage  # noqa: E402  (sibling script)
 CODEX_BOT = "chatgpt-codex-connector[bot]"
 QUICK_TIMEOUT = 30
 LONG_TIMEOUT = 300
+# Seconds to wait before each further attempt of a gh call that failed on the network.
+# ORCH_GH_RETRY_DELAYS overrides it ("0,0" in tests, "" for no retry).
+GH_RETRY_DELAYS = (2, 5, 10, 20, 30)
+# gh errors that say the connection failed, not that GitHub refused the request.
+TRANSIENT_GH_ERROR = re.compile(
+    r"TLS handshake timeout|connection reset by peer|connection refused|broken pipe|i/o timeout"
+    r'|": (?:unexpected )?EOF\b|timeout awaiting response headers|context deadline exceeded'
+    r"|no such host|temporary failure in name resolution|network is unreachable"
+    r"|server closed idle connection|HTTP 50[234]\b",
+    re.I,
+)
 PROTECTED_BRANCHES = ("main", "master")
 DELIVERY_HEADER = [
     "Implementer model",
@@ -94,8 +105,39 @@ def git(args, cwd, timeout=QUICK_TIMEOUT, check=True):
     return run(["git"] + args, cwd=cwd, timeout=timeout, check=check)
 
 
-def gh(args, cwd, timeout=QUICK_TIMEOUT, check=True):
-    return run(["gh"] + args, cwd=cwd, timeout=timeout, check=check)
+def gh_retry_delays():
+    raw = os.environ.get("ORCH_GH_RETRY_DELAYS")
+    if raw is None:
+        return GH_RETRY_DELAYS
+    try:
+        return tuple(float(part) for part in raw.split(",") if part.strip())
+    except ValueError:
+        raise OrchError(f'ORCH_GH_RETRY_DELAYS must be numbers separated by commas, got "{raw}"')
+
+
+def gh(args, cwd, timeout=QUICK_TIMEOUT, check=True, settled=None):
+    """Run gh, trying again after a network failure (TRANSIENT_GH_ERROR); any other failure is
+    final at once. `settled` is for a call that must not take effect twice (a comment, a merge):
+    a failed connection does not say whether GitHub got the request, so before each further
+    attempt it is asked whether the change is already there, and True ends the call as done."""
+    cmd = ["gh"] + args
+    delays = gh_retry_delays()
+    attempts = 0
+    while True:
+        result = run(cmd, cwd=cwd, timeout=timeout, check=False)
+        attempts += 1
+        if result.returncode == 0:
+            return result
+        if not TRANSIENT_GH_ERROR.search(result.stderr or result.stdout) or attempts > len(delays):
+            break
+        time.sleep(delays[attempts - 1])
+        if settled and settled():
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+    if check:
+        reason = (result.stderr or result.stdout).strip() or f"exit {result.returncode}"
+        tried = f" (network failure, {attempts} attempts)" if attempts > 1 else ""
+        raise OrchError(f"{' '.join(cmd[:3])}{tried}: {reason[-1500:]}")
+    return result
 
 
 def gh_json(args, cwd, timeout=QUICK_TIMEOUT):
@@ -385,8 +427,12 @@ def review_items(args):
     return items
 
 
+def comment_count(repo, number, text):
+    return sum(text in (c.get("body") or "") for c in repo.api(f"issues/{number}/comments", paginate=True))
+
+
 def comment_exists(repo, number, marker):
-    return any(marker in (c.get("body") or "") for c in repo.api(f"issues/{number}/comments", paginate=True))
+    return comment_count(repo, number, marker) > 0
 
 
 def cmd_review(args, repo):
@@ -402,7 +448,8 @@ def cmd_review(args, repo):
     if comment_exists(repo, args.pr, marker):
         return {"pr": args.pr, "posted": False, "reason": "A review for this head was already posted", "marker": marker}
     if not args.dry_run:
-        with_body_file(body, lambda path: gh(["pr", "comment", str(args.pr), "--repo", repo.selector, "--body-file", path], repo.cwd))
+        with_body_file(body, lambda path: gh(["pr", "comment", str(args.pr), "--repo", repo.selector, "--body-file", path],
+                                             repo.cwd, settled=lambda: comment_exists(repo, args.pr, marker)))
     return {"pr": args.pr, "posted": not args.dry_run, "marker": marker, "body": body if args.dry_run else None}
 
 
@@ -417,7 +464,11 @@ def cmd_post(args, repo):
         body = body.rstrip() + "\n\n" + marker + "\n"
     if not args.dry_run:
         kind = "pr" if args.pr else "issue"
-        with_body_file(body, lambda path: gh([kind, "comment", str(number), "--repo", repo.selector, "--body-file", path], repo.cwd))
+        # Without a marker the same text may have been posted before, so count instead.
+        needle = marker or body.strip()
+        before = 0 if marker else comment_count(repo, number, needle)
+        with_body_file(body, lambda path: gh([kind, "comment", str(number), "--repo", repo.selector, "--body-file", path],
+                                             repo.cwd, settled=lambda: comment_count(repo, number, needle) > before))
     return {"number": number, "posted": not args.dry_run, "marker": marker}
 
 
@@ -472,7 +523,8 @@ def cmd_merge(args, repo):
             result.update({"merged": False, "dryRun": True})
             return result
         merge = gh(["pr", "merge", str(args.pr), "--repo", repo.selector, f"--{method}",
-                    "--match-head-commit", sha], repo.cwd, LONG_TIMEOUT, check=False)
+                    "--match-head-commit", sha], repo.cwd, LONG_TIMEOUT, check=False,
+                   settled=lambda: repo.pr(args.pr, "state")["state"] == "MERGED")
         confirmed = None
         for _ in range(5):
             confirmed = repo.pr(args.pr, "state,headRefOid,mergeCommit")
@@ -495,8 +547,10 @@ def cmd_merge(args, repo):
         for dependent in dependents:
             gh(["pr", "edit", str(dependent["number"]), "--repo", repo.selector, "--base", pr["baseRefName"]], repo.cwd)
             result["retargeted"].append(dependent["number"])
+        ref = f"repos/{repo.name}/git/ref/heads/{pr['headRefName']}"
         deleted = gh(["api", "--hostname", repo.host, "-X", "DELETE",
-                      f"repos/{repo.name}/git/refs/heads/{pr['headRefName']}"], repo.cwd, check=False)
+                      f"repos/{repo.name}/git/refs/heads/{pr['headRefName']}"], repo.cwd, check=False,
+                     settled=lambda: "HTTP 404" in gh(["api", "--hostname", repo.host, ref], repo.cwd, check=False).stderr)
         result["remoteBranchDeleted"] = deleted.returncode == 0
     if not args.no_pull:
         result["localDefaultBranch"] = update_local_default(repo, repo.cwd)
