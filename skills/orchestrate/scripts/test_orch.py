@@ -52,6 +52,12 @@ def read(path):
         return handle.read()
 
 cmd = args[:2]
+# "drop": {"pr view": 2} fails the next two `gh pr view` calls before GitHub sees them.
+drops = state.get("drop", {})
+key = " ".join(cmd)
+if drops.get(key):
+    drops[key] -= 1; save()
+    fail('Post "https://api.github.com/graphql": net/http: TLS handshake timeout')
 if cmd == ["repo", "view"]:
     out(state["repo"])
 if cmd == ["pr", "view"]:
@@ -67,6 +73,10 @@ if cmd == ["pr", "edit"]:
     save(); sys.exit(0)
 if cmd in (["pr", "comment"], ["issue", "comment"]):
     state["comments"].setdefault(args[2], []).append({"body": read(flag("--body-file")), "user": {"login": "me"}})
+    if state.get("reset_after_comment"):
+        # The comment lands, the answer is lost.
+        state["reset_after_comment"] = False; save()
+        fail('Post "https://api.github.com/graphql": read tcp 198.18.0.1:50692->198.18.0.26:443: read: connection reset by peer')
     save(); sys.exit(0)
 if cmd == ["pr", "merge"]:
     pr = state["prs"][args[2]]
@@ -94,7 +104,15 @@ if cmd == ["pr", "checks"]:
 if args[0] == "api":
     endpoint = [a for a in args if a.startswith("repos/")][0].split("?")[0]
     if "-X" in args and flag("-X") == "DELETE":
-        state["deleted_refs"].append(endpoint.rsplit("/", 1)[1]); save(); sys.exit(0)
+        state["deleted_refs"].append(endpoint.rsplit("/", 1)[1]); save()
+        if state.get("reset_after_delete"):
+            state["reset_after_delete"] = False; save()
+            fail('Delete "https://api.github.com/x": read: connection reset by peer')
+        sys.exit(0)
+    if "/git/ref/heads/" in endpoint:
+        if endpoint.rsplit("/", 1)[1] in state["deleted_refs"]:
+            fail("gh: Not Found (HTTP 404)")
+        out({"ref": endpoint})
     if endpoint == "repos/owner/repo":
         out(state["settings"])
     match = re.match(r"repos/owner/repo/(issues|pulls)/(\d+)/(comments|reactions)$", endpoint)
@@ -145,7 +163,8 @@ class Sandbox:
             handle.write(GH_STANDIN.replace("#!/usr/bin/env python3", "#!" + sys.executable, 1))
         os.chmod(gh, 0o755)
         self.state_file = os.path.join(self.root, "gh-state.json")
-        self.env = dict(os.environ, PATH=bin_dir + os.pathsep + os.environ["PATH"], GH_STANDIN_STATE=self.state_file)
+        self.env = dict(os.environ, PATH=bin_dir + os.pathsep + os.environ["PATH"], GH_STANDIN_STATE=self.state_file,
+                        ORCH_GH_RETRY_DELAYS="0,0")
         self.set_state({
             "repo": {"nameWithOwner": "owner/repo", "url": "https://github.com/owner/repo",
                      "defaultBranchRef": {"name": "main"}, "description": "A test project."},
@@ -326,6 +345,92 @@ class ReviewTest(SandboxTest):
         self.assertTrue(first["posted"])
         self.assertFalse(second["posted"])
         self.assertTrue(self.box.state()["comments"]["3"][0]["body"].startswith("## Status\n\n- line one\n- line two\n"))
+
+
+class NetworkRetryTest(SandboxTest):
+    def count(self, *cmd):
+        return sum(1 for call in self.box.calls() if call[:len(cmd)] == list(cmd))
+
+    def test_only_network_failures_count_as_transient(self):
+        for text in ('Post "https://api.github.com/graphql": net/http: TLS handshake timeout',
+                     'Get "https://api.github.com/repos/o/r": read tcp 1.2.3.4:5->6.7.8.9:443: read: connection reset by peer',
+                     'Post "https://api.github.com/graphql": EOF',
+                     "gh: Bad Gateway (HTTP 502)"):
+            self.assertTrue(orch.TRANSIENT_GH_ERROR.search(text), text)
+        for text in ("GraphQL: Base branch was modified", "gh: Not Found (HTTP 404)", "head mismatch",
+                     "HTTP 422: Validation Failed", "no checks reported on the 'x' branch"):
+            self.assertFalse(orch.TRANSIENT_GH_ERROR.search(text), text)
+
+    def test_a_read_that_fails_twice_on_the_network_succeeds_on_the_third_attempt(self):
+        head = "d" * 40
+        self.box.pr(20, head, "7-x")
+        self.box.update(drop={"pr view": 2})
+        result = self.box.orch("review", "--pr", "20", "--sha", head, "--verdict", "accepted", "--print-only",
+                               "--item", "tests", "--result", "pass", "--evidence", "ok")
+        self.assertEqual(result["_exit"], 0, result)
+        self.assertEqual(self.count("pr", "view"), 3)
+
+    def test_a_network_failure_that_lasts_is_reported_with_the_attempt_count(self):
+        head = "d" * 40
+        self.box.pr(20, head, "7-x")
+        self.box.update(drop={"pr view": 9})
+        result = self.box.orch("review", "--pr", "20", "--sha", head, "--verdict", "accepted", "--print-only")
+        self.assertEqual(result["_exit"], 1, result)
+        self.assertIn("TLS handshake timeout", result["error"])
+        self.assertIn("3 attempts", result["error"])
+        self.assertEqual(self.count("pr", "view"), 3)  # two delays configured, so three attempts
+
+    def test_a_refusal_from_github_is_not_retried(self):
+        result = self.box.orch("review", "--pr", "99", "--sha", "d" * 40, "--verdict", "accepted", "--print-only")
+        self.assertEqual(result["_exit"], 1, result)
+        self.assertEqual(self.count("pr", "view"), 1)
+
+    def test_a_comment_that_landed_before_the_connection_dropped_is_not_posted_twice(self):
+        head = "d" * 40
+        self.box.pr(20, head, "7-x")
+        self.box.update(reset_after_comment=True)
+        result = self.box.orch("review", "--pr", "20", "--sha", head, "--verdict", "accepted",
+                               "--item", "tests", "--result", "pass", "--evidence", "ok")
+        self.assertEqual(result["_exit"], 0, result)
+        self.assertTrue(result["posted"])
+        self.assertEqual(len(self.box.state()["comments"]["20"]), 1)
+        self.assertEqual(self.count("pr", "comment"), 1)
+
+        body = os.path.join(self.box.root, "status.md")
+        with open(body, "w") as handle:
+            handle.write("Status without a marker\n")
+        self.box.update(reset_after_comment=True)
+        posted = self.box.orch("post", "--issue", "20", "--body-file", body)
+        self.assertEqual(posted["_exit"], 0, posted)
+        self.assertEqual(len(self.box.state()["comments"]["20"]), 2)
+
+        # The same text again: the earlier comment must not pass for this one.
+        self.box.update(drop={"issue comment": 1})
+        again = self.box.orch("post", "--issue", "20", "--body-file", body)
+        self.assertEqual(again["_exit"], 0, again)
+        self.assertEqual(len(self.box.state()["comments"]["20"]), 3)
+
+    def test_a_comment_that_never_reached_github_is_posted_on_the_next_attempt(self):
+        head = "d" * 40
+        self.box.pr(20, head, "7-x")
+        self.box.update(drop={"pr comment": 1})
+        result = self.box.orch("review", "--pr", "20", "--sha", head, "--verdict", "accepted",
+                               "--item", "tests", "--result", "pass", "--evidence", "ok")
+        self.assertEqual(result["_exit"], 0, result)
+        self.assertEqual(len(self.box.state()["comments"]["20"]), 1)
+        self.assertEqual(self.count("pr", "comment"), 2)
+
+
+    def test_a_dropped_merge_is_tried_again_and_a_branch_delete_that_landed_counts_as_done(self):
+        head = "d" * 40
+        self.box.pr(40, head, "40-feature")
+        self.box.update(reset_after_delete=True, drop={"pr merge": 1})
+        result = self.box.orch("merge", "--pr", "40", "--sha", head, "--no-pull")
+        self.assertEqual(result["_exit"], 0, result)
+        self.assertTrue(result["merged"])
+        self.assertTrue(result["remoteBranchDeleted"])
+        self.assertEqual(self.box.state()["deleted_refs"], ["40-feature"])
+        self.assertEqual(self.count("pr", "merge"), 2)
 
 
 class MergeAndCleanupTest(SandboxTest):
