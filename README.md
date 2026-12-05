@@ -3,6 +3,17 @@
 [![CI](https://github.com/nervouna/orchestrate/actions/workflows/ci.yml/badge.svg)](https://github.com/nervouna/orchestrate/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
+> [!IMPORTANT]
+> **orchestrate has moved to [nervouna/agent-workflows](https://github.com/nervouna/agent-workflows/tree/main/skills/orchestrate).** This repository is no longer updated, and `npx skills update` on an install from here keeps fetching this old copy. Remove that install and add the skill from its new home:
+>
+> ```sh
+> npx skills remove orchestrate -g
+> npx skills add nervouna/agent-workflows --skill orchestrate -g \
+>   -a codex -a claude-code -a antigravity -a antigravity-cli -a pi
+> ```
+>
+> Report bugs and send fixes there. The rest of this page describes the last version published here.
+
 A cross-agent skill for running software projects through GitHub as an orchestrator: plan milestones as issues, write each issue as a spec, dispatch isolated implementer workers to deliver one PR per issue, independently re-run acceptance commands in review, merge, and release.
 
 Supports **Claude Code**, **Codex**, **Antigravity**, and **Pi Agent** from one repository managed with [`npx skills`](https://github.com/vercel-labs/skills).
